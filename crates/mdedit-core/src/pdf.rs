@@ -32,6 +32,7 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
 mod annot;
+mod revocation;
 mod sign;
 mod signature;
 mod timestamp;
@@ -43,6 +44,9 @@ mod write;
 
 pub use annot::{
     Editable, Item, Kind, MAX_SIZE, MIN_SIZE, SaveError, check, flatten, save, text_width,
+};
+pub use revocation::{
+    Evidence, Fetch, OnlineCheck, Request, Revocation, Whose, check_certificates_online,
 };
 pub use sign::{
     DigitalId, IdError, KeyKind, Look, SignError, SignSpec, SignTime, Stamp, sign, sign_preview,

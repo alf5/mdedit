@@ -41,6 +41,10 @@ libc = "0.2"
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["syntect", "test-support"] }
 pdf-writer = "0.15"
+# Reads the certificate chains the live revocation test asks about.
+der = { version = "0.7", features = ["pem"] }
+x509-cert = { version = "0.2", features = ["pem"] }
+jiff = "0.2"
 
 # Installers, built with cargo-packager (https://github.com/crabnebula-dev/cargo-packager)
 # from the release binary:

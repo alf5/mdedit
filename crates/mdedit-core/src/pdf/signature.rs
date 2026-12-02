@@ -33,6 +33,7 @@ use sha2::Digest as _;
 use x509_cert::Certificate;
 use x509_cert::name::Name as DName;
 
+use super::revocation::{self, Evidence, Fetch, OnlineCheck, Revocation};
 use super::timestamp::Timestamp;
 use super::trust::{CertPath, Hash, Trust, hex, verify_prehash};
 
@@ -142,6 +143,9 @@ pub struct Signature {
     pub valid: Option<(i64, i64)>,
     /// The signer's certificate (DER), for trusting it.
     pub certificate: Option<Vec<u8>>,
+    /// Whether its Digital ID (or an issuer above it) was revoked, as far
+    /// as answers stored in the document say; asking online replaces it.
+    pub revocation: Revocation,
 }
 
 /// How a signature stands, all things considered.
@@ -232,6 +236,14 @@ impl Signature {
                     .into(),
             );
         }
+        // A revoked Digital ID (or issuer) can't vouch for a signature,
+        // unless a trusted time shows it was made before the revocation.
+        if let (Some(problem), Revocation::Revoked { at, .. }) =
+            (self.revocation.problem(), &self.revocation)
+            && self.trusted_time(trust).is_none_or(|t| t >= *at)
+        {
+            return Status::Bad(problem);
+        }
         // Was the Digital ID valid when it signed? A trusted time says when
         // that was; without one, all that can be known is whether it is
         // valid now.
@@ -268,6 +280,12 @@ impl Signature {
         }
     }
 
+    /// Ask the issuers online whether its Digital ID, or an issuer above
+    /// it, was revoked, at `now` (seconds since 1970).
+    pub fn check_online(&self, fetch: Fetch<'_>, now: i64) -> OnlineCheck {
+        revocation::check_online(&self.path.certificates(), fetch, now)
+    }
+
     /// The signer's name, or a stand-in.
     pub fn who(&self) -> &str {
         self.signer
@@ -291,6 +309,7 @@ impl Document {
             now: None,
             signed: HashMap::new(),
         };
+        let stored = self.stored_evidence();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for (field, id) in self.signature_fields() {
@@ -304,7 +323,40 @@ impl Document {
             let Some(dict) = self.pdf.xref().get::<Dict<'_>>(id) else {
                 continue;
             };
-            out.push(self.check_one(&mut versions, field, id, &dict));
+            out.push(self.check_one(&mut versions, field, id, &dict, &stored));
+        }
+        out
+    }
+
+    /// The revocation answers and certificates kept in the document's
+    /// security store (`/DSS`) for checking its signatures later.
+    pub(super) fn stored_evidence(&self) -> Evidence {
+        let mut out = Evidence::default();
+        let xref = self.pdf.xref();
+        let Some(dss) = xref
+            .get::<Dict<'_>>(xref.root_id())
+            .and_then(|c| c.get::<Dict<'_>>(b"DSS"))
+        else {
+            return out;
+        };
+        let streams = |key: &[u8]| -> Vec<Vec<u8>> {
+            dss.get::<Array<'_>>(key)
+                .map(|a| {
+                    a.iter::<hayro::hayro_syntax::object::Stream<'_>>()
+                        .take(64)
+                        .filter_map(|s| s.decoded().ok().map(|d| d.to_vec()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for d in streams(b"OCSPs") {
+            out.add_ocsp(&d);
+        }
+        for d in streams(b"CRLs") {
+            out.add_crl(&d);
+        }
+        for d in streams(b"Certs") {
+            out.add_cert(&d);
         }
         out
     }
@@ -334,6 +386,7 @@ impl Document {
         field: String,
         id: ObjectIdentifier,
         dict: &Dict<'_>,
+        stored: &Evidence,
     ) -> Signature {
         let bytes = versions.bytes;
         let mut sig = Signature {
@@ -351,6 +404,7 @@ impl Document {
             path: CertPath::default(),
             valid: None,
             certificate: None,
+            revocation: Revocation::NotChecked,
         };
         let range: Vec<i64> = dict
             .get::<Array<'_>>(b"ByteRange")
@@ -432,13 +486,14 @@ impl Document {
             sig.check = Check::Broken("It holds no signature.".into());
             return sig;
         };
-        match verify_cms(&contents, &parts) {
+        match verify_cms(&contents, &parts, stored) {
             Ok(v) => {
                 sig.signer = Some(v.signer);
                 sig.timestamp = v.timestamp;
                 sig.path = v.path;
                 sig.valid = v.valid;
                 sig.certificate = Some(v.certificate);
+                sig.revocation = v.revocation;
                 if sig.signed_at.is_none() {
                     sig.signed_at = v.signing_time;
                 }
@@ -600,6 +655,7 @@ struct Verified {
     valid: Option<(i64, i64)>,
     certificate: Vec<u8>,
     timestamp: Option<Timestamp>,
+    revocation: Revocation,
 }
 
 const MESSAGE_DIGEST: &str = "1.2.840.113549.1.9.4";
@@ -622,6 +678,8 @@ pub(super) struct Checked {
     pub value: Vec<u8>,
     /// A timestamp on it, as carried (not checked).
     pub token: Option<Vec<u8>>,
+    /// Revocation answers signed with it (Adobe's attribute), as carried.
+    pub archival: Option<Vec<u8>>,
 }
 
 /// Check the (first) signature in `signed` over `parts`. On failure, what
@@ -674,6 +732,7 @@ pub(super) fn check_signed_data(
     })?;
     let content = hash.digest(parts);
     let mut signing_time = None;
+    let mut archival = None;
     let message = match &signer_info.signed_attrs {
         Some(attrs) => {
             let mut digest = None;
@@ -683,6 +742,8 @@ pub(super) fn check_signed_data(
                     digest = first
                         .and_then(|v| v.decode_as::<der::asn1::OctetString>().ok())
                         .map(|o| o.as_bytes().to_vec());
+                } else if a.oid == oid(revocation::ARCHIVAL) {
+                    archival = first.and_then(|v| v.to_der().ok());
                 } else if a.oid == oid(SIGNING_TIME) {
                     signing_time = first
                         .and_then(|v| v.to_der().ok())
@@ -727,12 +788,17 @@ pub(super) fn check_signed_data(
         signing_time,
         value: value.to_vec(),
         token,
+        archival,
     })
 }
 
 /// Check a PDF signature's CMS over `parts`.
 #[allow(clippy::result_large_err)]
-fn verify_cms(der: &[u8], parts: &[&[u8]]) -> Result<Verified, (Check, Option<Signer>)> {
+fn verify_cms(
+    der: &[u8],
+    parts: &[&[u8]],
+    stored: &Evidence,
+) -> Result<Verified, (Check, Option<Signer>)> {
     let broken = |why: &str| (Check::Broken(why.into()), None);
     let unsupported = |why: &str| (Check::Unsupported(why.into()), None);
     // The hole is padded with zeros after the signature.
@@ -752,10 +818,17 @@ fn verify_cms(der: &[u8], parts: &[&[u8]]) -> Result<Verified, (Check, Option<Si
     let c = check_signed_data(&signed, parts)?;
     let v = &c.cert.tbs_certificate.validity;
     let secs = |t: x509_cert::time::Time| t.to_unix_duration().as_secs() as i64;
+    let path = CertPath::of(&c.cert, &c.certs);
+    let mut evidence = stored.clone();
+    if let Some(a) = &c.archival {
+        evidence.add_archival(a);
+    }
+    let revocation = revocation::judge(&path.certificates(), &c.certs, &evidence, None);
     Ok(Verified {
         signer: describe(&c.cert),
         signing_time: c.signing_time,
-        path: CertPath::of(&c.cert, &c.certs),
+        revocation,
+        path,
         valid: Some((secs(v.not_before), secs(v.not_after))),
         certificate: c.cert.to_der().unwrap_or_default(),
         timestamp: c.token.map(|t| super::timestamp::check(&t, &c.value)),
@@ -1658,6 +1731,7 @@ mod tests {
             path: CertPath::default(),
             valid: None,
             certificate: None,
+            revocation: Revocation::NotChecked,
         };
         assert_eq!(
             s.status(&nobody()),

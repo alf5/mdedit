@@ -373,6 +373,7 @@ impl PdfView {
                     Ok(opened) => {
                         this.ann.load(opened.items, opened.saveable);
                         this.signed.load(opened.signatures, opened.certified);
+                        this.check_revocation_on_open(cx);
                         Load::Ready(Arc::new(opened.doc))
                     }
                     Err(OpenError::Password) => Load::Password { wrong: retried },
@@ -470,6 +471,7 @@ impl PdfView {
                 this.bytes = bytes;
                 this.ann.load(opened.items, opened.saveable);
                 this.signed.load(opened.signatures, opened.certified);
+                this.check_revocation_on_open(cx);
                 this.show_document(opened.doc, cx);
             })
             .ok();
@@ -2416,6 +2418,43 @@ pub(crate) mod tests {
         // An unsigned file has no signatures and no bar.
         let (h2, plain) = open(cx, sample_pdf());
         assert!(plain.read_with(cx, |v, _| v.signatures().is_empty()));
+        let _ = (h, h2);
+    }
+
+    #[gpui_kit::test]
+    fn revocation_is_asked_about_only_when_wanted(cx: &mut TestAppContext) {
+        use mdedit_core::pdf::Revocation;
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fake = {
+            let asked = asked.clone();
+            move |_: &mdedit_core::pdf::Request| {
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err("offline".to_string())
+            }
+        };
+        let (h, view) = open(cx, signed_fixture("signed-rsa.pdf"));
+        view.update(cx, |v, _| v.signed.fetch = Arc::new(fake.clone()));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.signatures()[0].revocation.clone()),
+            Revocation::NotChecked,
+            "nothing stored, and nothing asked on opening"
+        );
+        // Asked for: a Digital ID its owner made has no issuer to ask.
+        cx.update(|cx| view.update(cx, |v, cx| v.check_revocation(0, cx)));
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(!v.checking_revocation(0));
+            match &v.signatures()[0].revocation {
+                Revocation::Unknown(why) => assert!(why.contains("made by its owner"), "{why}"),
+                other => panic!("{other:?}"),
+            }
+        });
+        // Wanted on opening: only signatures with an issuer are asked about.
+        cx.update(|cx| crate::state::AppState::update_prefs(cx, |p| p.check_revocation = true));
+        let (h2, again) = open(cx, signed_fixture("signed-rsa.pdf"));
+        cx.run_until_parked();
+        assert!(!again.read_with(cx, |v, _| v.checking_revocation(0)));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
         let _ = (h, h2);
     }
 

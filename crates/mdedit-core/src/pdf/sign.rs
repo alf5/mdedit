@@ -1182,6 +1182,39 @@ mod tests {
     }
 
     #[test]
+    fn a_revoked_id_breaks_a_signature_unless_trusted_time_came_first() {
+        use crate::pdf::timestamp::tests::FakeService;
+        use crate::pdf::{Revocation, Whose};
+        let id = DigitalId::create("Revoked Later", None, KeyKind::P256).unwrap();
+        let service = FakeService::new(now());
+        let mut sigs = check(&stamped(&id, &service));
+        let fp = id.signer.fingerprint.clone();
+        let trust = Trust::new([fp.clone()], [service.root.1.to_der().unwrap()]);
+        let revoked = |at| Revocation::Revoked {
+            at,
+            shown: "then".into(),
+            whose: Whose::Signer,
+            reason: None,
+            online: true,
+        };
+        // Revoked after the trusted time it was signed at: still good.
+        sigs[0].revocation = revoked(service.at + 3600);
+        assert!(matches!(
+            sigs[0].status(&trust),
+            Status::Good { trusted: true, .. }
+        ));
+        // Without a trusted time, nothing shows it came first.
+        let only_signer = Trust::new([fp], []);
+        assert_eq!(
+            sigs[0].status(&only_signer),
+            Status::Bad("Its Digital ID was revoked on then.".into())
+        );
+        // Revoked before it was signed.
+        sigs[0].revocation = revoked(service.at - 10);
+        assert!(matches!(sigs[0].status(&trust), Status::Bad(_)));
+    }
+
+    #[test]
     fn a_trusted_time_after_the_id_expired_is_bad() {
         use crate::pdf::timestamp::tests::FakeService;
         let id = DigitalId::create("Late Signer", None, KeyKind::P256).unwrap();

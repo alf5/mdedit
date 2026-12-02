@@ -56,7 +56,7 @@ impl Hash {
 
     /// The hash a certificate's signature algorithm names. SHA-1 isn't
     /// accepted here: a SHA-1 certificate can be forged.
-    fn of_cert_signature(o: &Oid) -> Option<Hash> {
+    pub(super) fn of_cert_signature(o: &Oid) -> Option<Hash> {
         Some(match o.to_string().as_str() {
             "1.2.840.113549.1.1.11" | "1.2.840.10045.4.3.2" => Hash::Sha256,
             "1.2.840.113549.1.1.12" | "1.2.840.10045.4.3.3" => Hash::Sha384,
@@ -166,22 +166,33 @@ pub(super) fn hex(bytes: &[u8]) -> String {
 }
 
 /// Was `child` signed by the key `issuer`?
-fn signed_by(child: &Certificate, issuer: &SubjectPublicKeyInfoOwned) -> bool {
-    let alg = &child.signature_algorithm.oid;
-    let Some(hash) = Hash::of_cert_signature(alg) else {
-        return false;
-    };
+pub(super) fn signed_by(child: &Certificate, issuer: &SubjectPublicKeyInfoOwned) -> bool {
     let Ok(tbs) = child.tbs_certificate.to_der() else {
         return false;
     };
     let Some(signature) = child.signature.as_bytes() else {
         return false;
     };
-    verify_prehash(issuer, alg, hash, &hash.digest(&[&tbs]), signature).unwrap_or(false)
+    key_signed(issuer, &child.signature_algorithm.oid, &tbs, signature)
+}
+
+/// Did the key `key` make `signature` (algorithm `alg`) over `data`, as an
+/// issuer signs certificates, revocation lists and OCSP answers? Never
+/// with SHA-1.
+pub(super) fn key_signed(
+    key: &SubjectPublicKeyInfoOwned,
+    alg: &Oid,
+    data: &[u8],
+    signature: &[u8],
+) -> bool {
+    let Some(hash) = Hash::of_cert_signature(alg) else {
+        return false;
+    };
+    verify_prehash(key, alg, hash, &hash.digest(&[data]), signature).unwrap_or(false)
 }
 
 /// May `cert` vouch for others: is it an issuer?
-fn is_issuer(cert: &Certificate) -> bool {
+pub(super) fn is_issuer(cert: &Certificate) -> bool {
     let Some(exts) = cert.tbs_certificate.extensions.as_ref() else {
         return false;
     };
@@ -235,7 +246,7 @@ pub(super) fn validity(cert: &Certificate) -> (i64, i64) {
     (secs(v.not_before), secs(v.not_after))
 }
 
-fn valid_at(cert: &Certificate, at: i64) -> bool {
+pub(super) fn valid_at(cert: &Certificate, at: i64) -> bool {
     let (from, to) = validity(cert);
     from <= at && at <= to
 }
@@ -277,6 +288,9 @@ pub struct CertPath {
     open_top: Option<Vec<u8>>,
     /// When each is valid, in seconds since 1970.
     valid: Vec<(i64, i64)>,
+    /// The certificates themselves (DER), the signer's first: for asking
+    /// whether any was revoked.
+    certs: Vec<Vec<u8>>,
 }
 
 impl CertPath {
@@ -291,12 +305,21 @@ impl CertPath {
             fingerprints: chain.iter().map(fingerprint).collect(),
             open_top: chain.last().filter(|_| open).and_then(|c| c.to_der().ok()),
             valid: chain.iter().map(validity).collect(),
+            certs: chain.iter().filter_map(|c| c.to_der().ok()).collect(),
         }
     }
 
     /// The fingerprints, the signer's certificate first.
     pub fn fingerprints(&self) -> &[String] {
         &self.fingerprints
+    }
+
+    /// The certificates, the signer's first.
+    pub(super) fn certificates(&self) -> Vec<Certificate> {
+        self.certs
+            .iter()
+            .filter_map(|d| Certificate::from_der(d).ok())
+            .collect()
     }
 }
 
@@ -424,7 +447,7 @@ fn timestamp_roots() -> &'static [Certificate] {
 
 /// A certificate's extended key usage: whether it is critical, and the
 /// uses it allows. None when it has none (no limit).
-fn extended_uses(cert: &Certificate) -> Option<(bool, Vec<Oid>)> {
+pub(super) fn extended_uses(cert: &Certificate) -> Option<(bool, Vec<Oid>)> {
     let ext = cert
         .tbs_certificate
         .extensions

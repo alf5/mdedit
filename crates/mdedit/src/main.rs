@@ -12,6 +12,7 @@ mod doc;
 mod editor;
 mod files;
 mod hex_view;
+mod net;
 mod palette;
 mod pdf_view;
 mod scan;

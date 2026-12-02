@@ -3,6 +3,7 @@
 //! issuer's (a company's, say) for every Digital ID it issued.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -255,6 +256,28 @@ impl Render for TrustPanel {
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().text_sm().text_color(danger).child(e))
             })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .pt(px(4.))
+                    .child(
+                        Checkbox::new("trust-check-revocation")
+                            .label("Check for revoked Digital IDs when opening a signed PDF")
+                            .checked(AppState::prefs(cx).check_revocation)
+                            .on_click(cx.listener(|_, on: &bool, _, cx| {
+                                let on = *on;
+                                AppState::update_prefs(cx, |p| p.check_revocation = on);
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().pl(px(24.)).text_xs().text_color(muted).child(
+                        "Asks each signer's issuer online, which tells the issuer that \
+                         someone is checking that Digital ID. Without this, use Check \
+                         Revocation in a signature's details.",
+                    )),
+            )
     }
 }
 

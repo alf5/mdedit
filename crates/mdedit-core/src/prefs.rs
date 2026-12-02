@@ -120,6 +120,9 @@ pub struct Prefs {
     pub timestamp_server: Option<String>,
     /// Whether the last signature asked for trusted time.
     pub sign_timestamp: bool,
+    /// Ask signers' issuers online whether their Digital IDs were revoked
+    /// whenever a signed PDF is opened. Off: only when asked.
+    pub check_revocation: bool,
 }
 
 impl Default for Prefs {
@@ -147,6 +150,7 @@ impl Default for Prefs {
             sign_drawn: true,
             timestamp_server: None,
             sign_timestamp: false,
+            check_revocation: false,
         }
     }
 }

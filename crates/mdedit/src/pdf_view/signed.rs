@@ -3,6 +3,7 @@
 //! the document exactly as each signer signed it, and guards so adding to a
 //! signed document doesn't break what its signers allowed.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_kit::component::ActiveTheme as _;
@@ -10,7 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mdedit_core::pdf::{Check, Signature, Status};
+use mdedit_core::pdf::{Check, Evidence, Request, Revocation, Signature, Status};
 
 use super::annotate::Tool;
 use super::{PdfEvent, PdfView};
@@ -27,7 +28,17 @@ pub(super) struct Signed {
     comments_ok: bool,
     /// Asking that, for this tool.
     pub asking: Option<Tool>,
+    /// Asking online whether signature `i`'s Digital ID was revoked.
+    checking: HashMap<usize, Task<()>>,
+    /// What asking online gathered, by signature: for storing in the
+    /// document so it can be checked later without asking.
+    pub gathered: HashMap<usize, Evidence>,
+    /// How to fetch from the network (a stand-in in tests).
+    pub fetch: Fetcher,
 }
+
+/// A way to fetch from the network, shared with background work.
+pub type Fetcher = Arc<dyn Fn(&Request) -> Result<Vec<u8>, String> + Send + Sync>;
 
 impl Signed {
     pub fn new() -> Self {
@@ -37,6 +48,9 @@ impl Signed {
             viewing: None,
             comments_ok: false,
             asking: None,
+            checking: HashMap::new(),
+            gathered: HashMap::new(),
+            fetch: Arc::new(crate::net::fetch),
         }
     }
 
@@ -45,7 +59,21 @@ impl Signed {
         self.certified = certified;
         self.viewing = None;
         self.asking = None;
+        self.checking.clear();
+        self.gathered.clear();
     }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Can signature `s` be asked about online: checked, with a Digital ID an
+/// issuer made?
+fn askable(s: &Signature) -> bool {
+    s.check == Check::Valid && s.signer.as_ref().is_some_and(|sg| !sg.self_made)
 }
 
 /// Is it one of the person's own?
@@ -150,6 +178,57 @@ impl PdfView {
     pub fn status_of(&self, i: usize, cx: &App) -> Option<Status> {
         let s = self.signed.list.get(i)?;
         Some(s.status(&AppState::trust(cx)))
+    }
+
+    /// Is signature `i`'s revocation being asked about just now?
+    pub fn checking_revocation(&self, i: usize) -> bool {
+        self.signed.checking.contains_key(&i)
+    }
+
+    /// Ask the issuers online whether signature `i`'s Digital ID, or an
+    /// issuer above it, was revoked.
+    pub fn check_revocation(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(sig) = self.signed.list.get(i).cloned() else {
+            return;
+        };
+        if self.signed.checking.contains_key(&i) || sig.check != Check::Valid {
+            return;
+        }
+        let same = (sig.field.clone(), sig.signed_len);
+        let fetch = self.signed.fetch.clone();
+        let work = cx.background_spawn(async move { sig.check_online(&|r| fetch(r), unix_now()) });
+        let task = cx.spawn(async move |this, cx| {
+            let got = work.await;
+            this.update(cx, |this, cx| {
+                this.signed.checking.remove(&i);
+                // The same signature still: the document wasn't reopened.
+                if let Some(s) = this.signed.list.get_mut(i)
+                    && (s.field.clone(), s.signed_len) == same
+                {
+                    s.revocation = got.revocation;
+                    if !got.evidence.is_empty() {
+                        this.signed.gathered.insert(i, got.evidence);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.signed.checking.insert(i, task);
+        cx.notify();
+    }
+
+    /// Ask about every signature that can be asked about, if the person
+    /// wants that on opening.
+    pub(super) fn check_revocation_on_open(&mut self, cx: &mut Context<Self>) {
+        if !AppState::try_prefs(cx).is_some_and(|p| p.check_revocation) {
+            return;
+        }
+        for i in 0..self.signed.list.len() {
+            if askable(&self.signed.list[i]) {
+                self.check_revocation(i, cx);
+            }
+        }
     }
 
     /// Show the document as signature `i` signed it.
@@ -418,6 +497,9 @@ impl Render for SignatureList {
             .enumerate()
             .filter_map(|(i, s)| Some((s.clone(), view.status_of(i, cx)?)))
             .collect();
+        let checking: Vec<bool> = (0..list.len())
+            .map(|i| view.checking_revocation(i))
+            .collect();
         let mut col = div()
             .id("pdf-signature-list")
             .size_full()
@@ -549,6 +631,12 @@ impl Render for SignatureList {
                             .child(format!("Fingerprint {}", grouped(&signer.fingerprint))),
                     );
             }
+            if askable(&s) {
+                card = card.child(fact("Revocation:", revocation_words(&s, &trust)));
+            }
+            let can_ask = askable(&s);
+            let asking = checking[i];
+            let pdf_check = pdf.clone();
             let is_trusted = s
                 .signer
                 .as_ref()
@@ -588,6 +676,26 @@ impl Render for SignatureList {
                                 })
                             }),
                     )
+                    .when(can_ask, |d| {
+                        d.child(
+                            Button::new(("pdf-sig-revocation", i))
+                                .xsmall()
+                                .ghost()
+                                .label(if asking {
+                                    "Checking…"
+                                } else {
+                                    "Check Revocation"
+                                })
+                                .disabled(asking)
+                                .tooltip(
+                                    "Ask its issuer online whether this Digital ID was revoked. \
+                                     The issuer learns that someone is checking it.",
+                                )
+                                .on_click(move |_, _, cx| {
+                                    pdf_check.update(cx, |p, cx| p.check_revocation(i, cx))
+                                }),
+                        )
+                    })
                     .when(mine, |d| {
                         d.child(
                             div()
@@ -666,6 +774,30 @@ impl Render for SignatureList {
             col = col.child(card);
         }
         col.into_any_element()
+    }
+}
+
+/// What is known about whether a signature's Digital ID was revoked, in
+/// words.
+fn revocation_words(s: &Signature, trust: &mdedit_core::pdf::Trust) -> String {
+    match &s.revocation {
+        Revocation::NotChecked => "not checked".into(),
+        Revocation::Good {
+            shown,
+            online: true,
+            ..
+        } => format!("not revoked, its issuer said at {shown}"),
+        Revocation::Good { shown, .. } => {
+            format!("not revoked as of {shown}, by an answer stored in the document")
+        }
+        Revocation::Revoked { at, .. } => {
+            let problem = s.revocation.problem().unwrap_or_default();
+            match s.trusted_time(trust) {
+                Some(t) if t < *at => format!("{problem} That was after it was signed."),
+                _ => problem,
+            }
+        }
+        Revocation::Unknown(why) => format!("couldn't be checked. {why}"),
     }
 }
 

@@ -2376,7 +2376,8 @@ pub(crate) mod tests {
             status(cx, &view),
             Status::Good {
                 trusted: false,
-                changed: false
+                changed: false,
+                note: None,
             },
             "intact, but nobody vouches for the ID"
         );
@@ -2395,7 +2396,8 @@ pub(crate) mod tests {
             status(cx, &view),
             Status::Good {
                 trusted: true,
-                changed: false
+                changed: false,
+                note: None,
             }
         );
         // Details are asked for through the tab.
@@ -2439,7 +2441,8 @@ pub(crate) mod tests {
             status(cx, &view),
             Status::Good {
                 trusted: false,
-                changed: true
+                changed: true,
+                note: None,
             }
         );
         assert!(view.read_with(cx, |v, _| v.signatures()[0].later.comments));
@@ -2609,6 +2612,7 @@ pub(crate) mod tests {
         })
         .unwrap();
         cx.update(|cx| view.update(cx, |v, cx| v.sign_now(false, cx)));
+        cx.run_until_parked();
         view.read_with(cx, |v, _| {
             assert_eq!(
                 v.sign_dialog_error().as_deref(),
@@ -2632,6 +2636,7 @@ pub(crate) mod tests {
         })
         .unwrap();
         cx.update(|cx| view.update(cx, |v, cx| v.sign_now(false, cx)));
+        cx.run_until_parked();
         assert_eq!(asked.get(), Some(false), "the tab is asked to save");
         assert!(view.read_with(cx, |v, _| v.signing_pending()));
         // Remembered until quitting.
@@ -2666,7 +2671,8 @@ pub(crate) mod tests {
             status(cx, &view),
             Status::Good {
                 trusted: true,
-                changed: false
+                changed: false,
+                note: None,
             }
         );
         assert_eq!(items(cx, &view), [tick], "read back as an item");
@@ -2686,6 +2692,7 @@ pub(crate) mod tests {
         })
         .unwrap();
         cx.update(|cx| view.update(cx, |v, cx| v.sign_now(false, cx)));
+        cx.run_until_parked();
         let bytes = cx.update(|cx| view.update(cx, |v, cx| v.bytes_to_save(cx).unwrap()));
         cx.update(|cx| view.update(cx, |v, cx| v.mark_saved(bytes, cx)));
         frames(cx, h);
@@ -2695,6 +2702,90 @@ pub(crate) mod tests {
         });
         // Not remembered: asked for again next time.
         assert!(cx.update(|cx| cx.global::<crate::state::AppState>().unlocked.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn trusted_time_that_cant_be_had_signs_nothing_and_says_why(cx: &mut TestAppContext) {
+        let (h, view) = open(cx, sample_pdf());
+        digital_id(cx, "Tess Time");
+        let url = crate::timestamp::tests::server(200, b"nonsense".to_vec());
+        cx.update(|cx| {
+            crate::state::AppState::update_prefs(cx, |p| p.timestamp_server = Some(url))
+        });
+        use_tool(cx, h, &view, Tool::DigitalId);
+        let at = on_screen(cx, &view, 0, (300., 300.));
+        click(cx, h, at);
+        cx.update_window(h, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.fill_sign_dialog("password1", false, false, window, cx);
+                v.ask_trusted_time(true);
+                v.sign_now(false, cx);
+            })
+        })
+        .unwrap();
+        assert!(view.read_with(cx, |v, _| v.signing_busy()), "working on it");
+        // The fake service answers in its own thread: wait for it.
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if !view.read_with(cx, |v, _| v.signing_busy()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        view.read_with(cx, |v, _| {
+            assert!(!v.signing_pending());
+            let e = v.sign_dialog_error().expect("an error in the dialog");
+            assert!(
+                e.starts_with("The timestamp service's reply can't be read."),
+                "{e}"
+            );
+            assert!(
+                e.ends_with("untick trusted time to sign without it."),
+                "{e}"
+            );
+        });
+        assert!(
+            cx.update(|cx| crate::state::AppState::prefs(cx).sign_timestamp),
+            "remembered"
+        );
+        // Unticked, it signs.
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.ask_trusted_time(false);
+                v.sign_now(false, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.signing_pending()));
+        let bytes = cx.update(|cx| view.update(cx, |v, cx| v.bytes_to_save(cx).unwrap()));
+        let doc = Document::open(Arc::new(bytes.clone()), "").unwrap();
+        assert!(doc.signatures(&bytes)[0].timestamp.is_none());
+    }
+
+    #[gpui_kit::test]
+    fn a_document_changed_while_signing_isnt_saved_signed(cx: &mut TestAppContext) {
+        let (h, view) = open(cx, sample_pdf());
+        digital_id(cx, "Quick Change");
+        use_tool(cx, h, &view, Tool::DigitalId);
+        let at = on_screen(cx, &view, 0, (300., 300.));
+        click(cx, h, at);
+        cx.update_window(h, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.fill_sign_dialog("password1", false, false, window, cx)
+            })
+        })
+        .unwrap();
+        cx.update(|cx| view.update(cx, |v, cx| v.sign_now(false, cx)));
+        cx.run_until_parked();
+        // Something added before the save happened.
+        let tick = Item::new(0, Kind::Tick, (50., 50.), 20.);
+        cx.update(|cx| view.update(cx, |v, cx| v.add_item(tick, cx)));
+        let saved = cx.update(|cx| view.update(cx, |v, cx| v.bytes_to_save(cx)));
+        assert_eq!(
+            saved.unwrap_err(),
+            "The document changed while it was being signed. Sign it again."
+        );
+        assert!(!view.read_with(cx, |v, _| v.signing_pending()));
     }
 
     #[gpui_kit::test]
@@ -2708,6 +2799,7 @@ pub(crate) mod tests {
         click(cx, h, at);
         assert!(view.read_with(cx, |v, _| v.sign_dialog_rect().is_some()));
         cx.update(|cx| view.update(cx, |v, cx| v.sign_now(false, cx)));
+        cx.run_until_parked();
         assert_eq!(
             view.read_with(cx, |v, _| v.sign_dialog_error()).as_deref(),
             Some("Add a Digital ID to sign with first.")

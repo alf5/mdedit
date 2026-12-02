@@ -140,6 +140,93 @@ impl IdStore {
     }
 }
 
+/// A certificate the person trusts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrustedCert {
+    pub signer: Signer,
+    pub certificate: Vec<u8>,
+    /// It is an issuer: it vouches for the Digital IDs it issued.
+    pub issuer: bool,
+}
+
+impl TrustedCert {
+    pub fn fingerprint(&self) -> &str {
+        &self.signer.fingerprint
+    }
+}
+
+/// The certificates the person trusts, kept in mdedit's config folder as
+/// `<fingerprint>.cer`.
+pub struct TrustStore {
+    dir: PathBuf,
+}
+
+impl TrustStore {
+    /// `trusted` in mdedit's config folder.
+    pub fn default_location() -> Option<TrustStore> {
+        dirs::config_dir().map(|d| TrustStore::at(d.join("mdedit").join("trusted")))
+    }
+
+    pub fn at(dir: impl Into<PathBuf>) -> TrustStore {
+        TrustStore { dir: dir.into() }
+    }
+
+    fn file(&self, fingerprint: &str) -> PathBuf {
+        self.dir.join(format!("{fingerprint}.cer"))
+    }
+
+    /// Every trusted certificate, by name.
+    pub fn list(&self) -> Vec<TrustedCert> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut out: Vec<TrustedCert> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "cer"))
+            .filter_map(|p| std::fs::read(&p).ok())
+            .filter_map(describe)
+            .collect();
+        out.sort_by(|a, b| {
+            a.signer
+                .name
+                .to_lowercase()
+                .cmp(&b.signer.name.to_lowercase())
+        });
+        out
+    }
+
+    /// Trust a certificate: a file's contents (DER or PEM).
+    pub fn add(&self, data: &[u8]) -> Result<TrustedCert, String> {
+        let der = crate::pdf::read_certificate(data)
+            .ok_or("That file doesn't hold a certificate mdedit can read.")?;
+        let cert = describe(der).ok_or("That file doesn't hold a certificate mdedit can read.")?;
+        create_private_dir(&self.dir)
+            .and_then(|_| write_private(&self.file(cert.fingerprint()), &cert.certificate))
+            .map_err(|e| format!("The certificate couldn't be saved: {e}"))?;
+        Ok(cert)
+    }
+
+    /// Stop trusting one.
+    pub fn remove(&self, fingerprint: &str) -> std::io::Result<()> {
+        if fingerprint.is_empty() || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(());
+        }
+        match std::fs::remove_file(self.file(fingerprint)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn describe(der: Vec<u8>) -> Option<TrustedCert> {
+    Some(TrustedCert {
+        signer: crate::pdf::describe_certificate(&der)?,
+        issuer: crate::pdf::certificate_is_issuer(&der),
+        certificate: der,
+    })
+}
+
 #[cfg(unix)]
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
@@ -218,6 +305,49 @@ mod tests {
         assert!(ids.list().is_empty());
         // Names that aren't ours are left alone.
         ids.remove("../settings").unwrap();
+    }
+
+    #[test]
+    fn certificates_are_trusted_from_der_or_pem_and_forgotten() {
+        let dir = std::env::temp_dir().join(format!("mdedit-trusted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TrustStore::at(&dir);
+        assert!(store.list().is_empty());
+        assert!(store.add(b"not a certificate").is_err());
+        let id = DigitalId::create("Terry Trusted", None, KeyKind::P256).unwrap();
+        let der = id.certificate_der();
+        let b64 = {
+            // PEM by hand: base64 in lines of 64.
+            const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for c in der.chunks(3) {
+                let n = c
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+                for i in 0..4 {
+                    out.push(if i <= c.len() {
+                        T[(n >> (18 - 6 * i) & 63) as usize] as char
+                    } else {
+                        '='
+                    });
+                }
+            }
+            out.as_bytes()
+                .chunks(64)
+                .map(|l| String::from_utf8_lossy(l).into_owned())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let pem = format!("-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n");
+        let kept = store.add(pem.as_bytes()).unwrap();
+        assert_eq!(kept.certificate, der);
+        assert!(!kept.issuer, "a person, not an issuer");
+        assert_eq!(store.add(&der).unwrap(), kept, "the same again");
+        assert_eq!(store.list(), std::slice::from_ref(&kept));
+        store.remove(kept.fingerprint()).unwrap();
+        assert!(store.list().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

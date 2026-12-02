@@ -465,6 +465,8 @@ pub enum SignError {
     /// Already signed, so it can't be locked now.
     CantLock,
     NoSuchPage,
+    /// No timestamp could be had (says why).
+    Timestamp(String),
     Failed(String),
 }
 
@@ -482,7 +484,7 @@ impl std::fmt::Display for SignError {
                 "Only the first signature can lock a document, and this one is already signed."
             ),
             SignError::NoSuchPage => write!(f, "That page isn't in the document."),
-            SignError::Failed(why) => write!(f, "{why}"),
+            SignError::Timestamp(why) | SignError::Failed(why) => write!(f, "{why}"),
         }
     }
 }
@@ -513,12 +515,26 @@ impl SignTime {
     }
 }
 
+/// Gets a timestamp (RFC 3161 token, DER) for a signature value.
+pub type Stamp<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>, String>;
+
 /// `original` signed with `id` as `spec` says, at `time`.
 pub fn sign(
     original: &Arc<Vec<u8>>,
     id: &DigitalId,
     spec: &SignSpec,
     time: &SignTime,
+) -> Result<Vec<u8>, SignError> {
+    sign_with(original, id, spec, time, None)
+}
+
+/// As [`sign`], with a timestamp from `stamp` added to the signature.
+pub fn sign_with(
+    original: &Arc<Vec<u8>>,
+    id: &DigitalId,
+    spec: &SignSpec,
+    time: &SignTime,
+    stamp: Option<Stamp<'_>>,
 ) -> Result<Vec<u8>, SignError> {
     id.usable_at(time.at).map_err(SignError::Failed)?;
     let tail = write::read_tail(original).ok_or(SignError::Damaged)?;
@@ -741,7 +757,10 @@ pub fn sign(
     let padded = format!("{range:<width$}", width = BYTE_RANGE_HOLE.len());
     out[range_at..range_at + padded.len()].copy_from_slice(padded.as_bytes());
     let digest = id.hash(&[&out[..b], &out[c..]]);
-    let cms = id.cms(&digest).map_err(SignError::Failed)?;
+    let mut cms = id.cms(&digest).map_err(SignError::Failed)?;
+    if let Some(stamp) = stamp {
+        cms = with_timestamp(&cms, stamp)?;
+    }
     if cms.len() > SIG_BYTES {
         return Err(SignError::Failed(
             "The signature is too large for the room left for it.".into(),
@@ -752,6 +771,37 @@ pub fn sign(
     let digits = &hex.as_bytes()[1..hex.len() - 1];
     out[b + 1..b + 1 + digits.len()].copy_from_slice(digits);
     Ok(out)
+}
+
+/// `cms` with a timestamp on its signature, as an unsigned attribute.
+fn with_timestamp(cms: &[u8], stamp: Stamp<'_>) -> Result<Vec<u8>, SignError> {
+    use cms::content_info::ContentInfo;
+    use cms::signed_data::{SignedData, SignerInfos};
+    let failed = |_| SignError::Failed("The signature couldn't be made.".into());
+    let info = ContentInfo::from_der(cms).map_err(failed)?;
+    let mut signed = info.content.decode_as::<SignedData>().map_err(failed)?;
+    let mut infos: Vec<_> = signed.signer_infos.0.iter().cloned().collect();
+    let first = infos
+        .first_mut()
+        .ok_or(SignError::Failed("The signature couldn't be made.".into()))?;
+    let token = stamp(first.signature.as_bytes()).map_err(SignError::Timestamp)?;
+    let token = Any::from_der(&token).map_err(|_| {
+        SignError::Timestamp("The timestamp service's timestamp can't be read.".into())
+    })?;
+    let attr = Attribute {
+        oid: oid(super::signature::TIMESTAMP_TOKEN),
+        values: SetOfVec::try_from(vec![token]).map_err(failed)?,
+    };
+    let mut unsigned = first.unsigned_attrs.take().unwrap_or_default();
+    unsigned.insert(attr).map_err(failed)?;
+    first.unsigned_attrs = Some(unsigned);
+    signed.signer_infos = SignerInfos(SetOfVec::try_from(infos).map_err(failed)?);
+    ContentInfo {
+        content_type: info.content_type,
+        content: Any::encode_from(&signed).map_err(failed)?,
+    }
+    .to_der()
+    .map_err(failed)
 }
 
 /// A name for the new field that no other top-level field has.
@@ -915,7 +965,7 @@ fn text(out: &mut String, line: &str, x: f32, y: f32, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pdf::{Check, Status};
+    use crate::pdf::{Check, Status, Trust};
     use std::str::FromStr as _;
 
     fn sample() -> Arc<Vec<u8>> {
@@ -969,10 +1019,11 @@ mod tests {
         assert_eq!(s.allows, None);
         let fp = id.signer.fingerprint.clone();
         assert_eq!(
-            s.status(|f| f == fp),
+            s.status(&Trust::new([fp.to_string()], [])),
             Status::Good {
                 trusted: true,
-                changed: false
+                changed: false,
+                note: None,
             }
         );
     }
@@ -1009,7 +1060,7 @@ mod tests {
             "signed again, nothing else"
         );
         assert!(matches!(
-            first.status(|_| false),
+            first.status(&Trust::default()),
             Status::Good { changed: true, .. }
         ));
     }
@@ -1059,6 +1110,104 @@ mod tests {
             sign(&sample(), &id, &spec(), &later),
             Err(SignError::Failed(_))
         ));
+    }
+
+    /// Signed with `id`, timestamped by `service`.
+    fn stamped(
+        id: &DigitalId,
+        service: &crate::pdf::timestamp::tests::FakeService,
+    ) -> Arc<Vec<u8>> {
+        let stamp = |value: &[u8]| {
+            let (req, nonce) = crate::pdf::timestamp::request(value);
+            crate::pdf::timestamp::token_from_reply(&service.answer(&req), value, &nonce)
+        };
+        Arc::new(sign_with(&sample(), id, &spec(), &time(), Some(&stamp)).unwrap())
+    }
+
+    fn now() -> i64 {
+        jiff::Timestamp::now().as_second()
+    }
+
+    #[test]
+    fn a_timestamp_keeps_a_signature_good_after_its_id_expires() {
+        use crate::pdf::timestamp::tests::FakeService;
+        let id = DigitalId::create("Tim Stamp", None, KeyKind::P256).unwrap();
+        let fp = id.signer.fingerprint.clone();
+        let service = FakeService::new(now());
+        let signed = stamped(&id, &service);
+        let sigs = check(&signed);
+        assert_eq!(sigs[0].check, Check::Valid);
+        let ts = sigs[0].timestamp.as_ref().expect("a timestamp");
+        assert_eq!(ts.check, Check::Valid);
+        assert_eq!(ts.service, "Test Time Service");
+        assert!(!ts.known);
+        let ten_years = now() + 10 * 365 * 24 * 3600;
+        let good = |note: Option<String>, trusted| Status::Good {
+            trusted,
+            changed: false,
+            note,
+        };
+
+        // The service is trusted: the time is, and the ID was valid then.
+        let trust = Trust::new([fp.clone()], [service.root.1.to_der().unwrap()]);
+        assert_eq!(sigs[0].trusted_time(&trust), Some(service.at));
+        assert_eq!(sigs[0].status_at(&trust, now()), good(None, true));
+        assert_eq!(sigs[0].status_at(&trust, ten_years), good(None, true));
+
+        // An unknown service's time counts for nothing: past the ID's
+        // expiry it can't be vouched for.
+        let only_signer = Trust::new([fp.clone()], []);
+        assert_eq!(sigs[0].trusted_time(&only_signer), None);
+        assert_eq!(sigs[0].status_at(&only_signer, now()), good(None, true));
+        match sigs[0].status_at(&only_signer, ten_years) {
+            Status::Good {
+                trusted: false,
+                note: Some(n),
+                ..
+            } => assert!(n.starts_with("its Digital ID expired on"), "{n}"),
+            other => panic!("{other:?}"),
+        }
+
+        // Without a timestamp, likewise.
+        let plain = check(&Arc::new(sign(&sample(), &id, &spec(), &time()).unwrap()));
+        assert!(plain[0].timestamp.is_none());
+        assert!(matches!(
+            plain[0].status_at(&trust, ten_years),
+            Status::Good {
+                trusted: false,
+                note: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_trusted_time_after_the_id_expired_is_bad() {
+        use crate::pdf::timestamp::tests::FakeService;
+        let id = DigitalId::create("Late Signer", None, KeyKind::P256).unwrap();
+        // The service says it was signed in ten years' time.
+        let service = FakeService::new(now() + 10 * 365 * 24 * 3600);
+        let sigs = check(&stamped(&id, &service));
+        let trust = Trust::new([], [service.root.1.to_der().unwrap()]);
+        match sigs[0].status_at(&trust, now()) {
+            Status::Bad(why) => assert!(
+                why.starts_with("It was signed when its Digital ID wasn't valid"),
+                "{why}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failed_timestamp_signs_nothing() {
+        let id = DigitalId::create("No Time", None, KeyKind::P256).unwrap();
+        let stamp = |_: &[u8]| Err("The timestamp service didn't answer.".to_string());
+        assert_eq!(
+            sign_with(&sample(), &id, &spec(), &time(), Some(&stamp)),
+            Err(SignError::Timestamp(
+                "The timestamp service didn't answer.".into()
+            ))
+        );
     }
 
     #[test]

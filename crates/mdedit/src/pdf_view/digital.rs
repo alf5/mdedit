@@ -1,8 +1,10 @@
 //! Signing with a Digital ID: a box dragged (or clicked) onto a page, the
-//! dialog that picks the ID and what the box shows, and the request that
-//! the tab's next save carries out. The signing itself happens as the file
-//! is written (see `bytes_to_save`), so Sign & Save and Sign & Save As go
-//! through the same saving as everything else.
+//! dialog that picks the ID and what the box shows, and the signing.
+//!
+//! Signing happens in the background, since trusted time means asking a
+//! timestamp service over the network. The signed file is then handed to
+//! the tab's next save (see `bytes_to_save`), so Sign & Save and Sign & Save
+//! As go through the same saving as everything else.
 
 use std::sync::Arc;
 
@@ -11,11 +13,11 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::radio::Radio;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mdedit_core::digital_ids::StoredId;
-use mdedit_core::pdf::{DigitalId, Look, SignSpec, SignTime};
+use mdedit_core::pdf::{DigitalId, Look, SignError, SignSpec, SignTime};
 
 use super::annotate::Tool;
 use super::{Layout, PdfEvent, PdfView, to_render_image};
@@ -47,16 +49,27 @@ pub(super) struct SignDialog {
     reason: Entity<InputState>,
     drawn: bool,
     lock: bool,
+    /// Ask for trusted time.
+    timestamp: bool,
     error: Option<String>,
+    /// Signing now: what it's doing, and the work (dropped to cancel).
+    busy: Option<(String, Task<()>)>,
     preview: Option<(String, Arc<RenderImage>)>,
+}
+
+/// A signed file, waiting for the save.
+struct Ready {
+    /// The file it was signed on top of: the save must still be that.
+    unsigned: Vec<u8>,
+    signed: Vec<u8>,
 }
 
 #[derive(Default)]
 pub(super) struct Digital {
     placing: Option<Placing>,
     pub dialog: Option<SignDialog>,
-    /// What the next save signs with, once the dialog said go.
-    request: Option<(Arc<DigitalId>, SignSpec)>,
+    /// What the next save writes, once signed.
+    ready: Option<Ready>,
     /// The last save signed: the file is read afresh after.
     pub just_signed: bool,
 }
@@ -161,7 +174,9 @@ impl PdfView {
             reason,
             drawn: prefs.sign_drawn && prefs.signature.is_some(),
             lock: false,
+            timestamp: prefs.sign_timestamp && prefs.timestamp_server.is_some(),
             error: None,
+            busy: None,
             preview: None,
         });
         cx.notify();
@@ -199,27 +214,36 @@ impl PdfView {
         Ok(id)
     }
 
-    /// The dialog's Sign & Save (or Save As): ready the request, then ask
-    /// the tab to save.
+    /// The dialog's Sign & Save (or Save As): sign in the background, then
+    /// ask the tab to save.
     pub(super) fn sign_and_save(&mut self, save_as: bool, cx: &mut Context<Self>) {
-        let id = match self.unlock_chosen(cx) {
-            Ok(id) => id,
-            Err(e) => {
-                if let Some(d) = &mut self.digital.dialog {
-                    d.error = Some(e);
-                }
-                cx.notify();
-                return;
-            }
-        };
-        if let Err(e) = id.usable_at(std::time::SystemTime::now()) {
-            if let Some(d) = &mut self.digital.dialog {
+        if self
+            .digital
+            .dialog
+            .as_ref()
+            .is_none_or(|d| d.busy.is_some())
+        {
+            return;
+        }
+        let fail = |this: &mut Self, e: String, cx: &mut Context<Self>| {
+            if let Some(d) = &mut this.digital.dialog {
                 d.error = Some(e);
             }
             cx.notify();
-            return;
+        };
+        let id = match self.unlock_chosen(cx) {
+            Ok(id) => id,
+            Err(e) => return fail(self, e, cx),
+        };
+        if let Err(e) = id.usable_at(std::time::SystemTime::now()) {
+            return fail(self, e, cx);
         }
-        let Some(d) = self.digital.dialog.take() else {
+        let unsigned = match self.unsigned_bytes(cx) {
+            Ok(b) => b,
+            Err(e) => return fail(self, e, cx),
+        };
+        let lock = self.signatures().is_empty();
+        let Some(d) = self.digital.dialog.as_mut() else {
             return;
         };
         let drawn = AppState::prefs(cx)
@@ -228,28 +252,74 @@ impl PdfView {
             .filter(|s| d.drawn && !s.is_empty());
         let reason = d.reason.read(cx).value().trim().to_string();
         let reason = (!reason.is_empty()).then_some(reason);
-        AppState::update_prefs(cx, |p| {
-            p.default_id = Some(id.signer.fingerprint.clone());
-            p.sign_reason = reason.clone();
-            p.sign_drawn = d.drawn;
-        });
+        let server = AppState::prefs(cx)
+            .timestamp_server
+            .clone()
+            .filter(|_| d.timestamp);
+        let (drawn_pref, timestamp) = (d.drawn, d.timestamp);
         let spec = SignSpec {
             page: d.page,
             rect: d.rect,
             look: drawn.map_or(Look::Name, Look::Drawn),
-            reason,
+            reason: reason.clone(),
             location: None,
-            lock: d.lock && self.signatures().is_empty(),
+            lock: d.lock && lock,
         };
-        self.digital.request = Some((id, spec));
-        cx.emit(PdfEvent::Sign { save_as });
+        AppState::update_prefs(cx, |p| {
+            p.default_id = Some(id.signer.fingerprint.clone());
+            p.sign_reason = reason;
+            p.sign_drawn = drawn_pref;
+            p.sign_timestamp = timestamp;
+        });
+        let doing = match &server {
+            Some(url) => format!("Getting trusted time from {}…", crate::timestamp::host(url)),
+            None => "Signing…".to_string(),
+        };
+        let original = Arc::new(unsigned.clone());
+        let work = cx.background_spawn(async move {
+            let stamp = |value: &[u8]| match &server {
+                Some(url) => crate::timestamp::fetch(url, value),
+                None => Err(String::new()),
+            };
+            let stamp: Option<mdedit_core::pdf::Stamp<'_>> =
+                server.is_some().then_some(&stamp as _);
+            mdedit_core::pdf::sign_with(&original, &id, &spec, &SignTime::now(), stamp)
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = work.await;
+            this.update(cx, |this, cx| {
+                let Some(d) = this.digital.dialog.as_mut() else {
+                    return;
+                };
+                d.busy = None;
+                match result {
+                    Ok(signed) => {
+                        this.digital.dialog = None;
+                        this.digital.ready = Some(Ready { unsigned, signed });
+                        cx.emit(PdfEvent::Sign { save_as });
+                    }
+                    Err(SignError::Timestamp(e)) => {
+                        d.error = Some(format!(
+                            "{e} Try again, or untick trusted time to sign without it."
+                        ));
+                    }
+                    Err(e) => d.error = Some(e.to_string()),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        if let Some(d) = self.digital.dialog.as_mut() {
+            d.error = None;
+            d.busy = Some((doing, task));
+        }
         cx.notify();
     }
 
     /// The save that was to sign didn't happen (cancelled, or the file
     /// changed on disk): forget the request.
     pub fn forget_signing(&mut self, cx: &mut Context<Self>) {
-        if self.digital.request.take().is_some() {
+        if self.digital.ready.take().is_some() {
             cx.notify();
         }
     }
@@ -257,7 +327,23 @@ impl PdfView {
     /// Is a signing waiting for the save?
     #[cfg(test)]
     pub fn signing_pending(&self) -> bool {
-        self.digital.request.is_some()
+        self.digital.ready.is_some()
+    }
+
+    /// Signing in the background just now?
+    #[cfg(test)]
+    pub fn signing_busy(&self) -> bool {
+        self.digital
+            .dialog
+            .as_ref()
+            .is_some_and(|d| d.busy.is_some())
+    }
+
+    #[cfg(test)]
+    pub fn ask_trusted_time(&mut self, on: bool) {
+        if let Some(d) = &mut self.digital.dialog {
+            d.timestamp = on;
+        }
     }
 
     /// The dialog's box, if it's open.
@@ -306,16 +392,17 @@ impl PdfView {
         self.sign_and_save(save_as, cx)
     }
 
-    /// For saving: `bytes` signed as the dialog asked, if it did.
+    /// For saving: `bytes` as signed, if the dialog signed them.
     pub(super) fn sign_if_asked(&mut self, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         self.digital.just_signed = false;
-        let Some((id, spec)) = self.digital.request.take() else {
+        let Some(ready) = self.digital.ready.take() else {
             return Ok(bytes);
         };
-        let signed = mdedit_core::pdf::sign(&Arc::new(bytes), &id, &spec, &SignTime::now())
-            .map_err(|e| e.to_string())?;
+        if ready.unsigned != bytes {
+            return Err("The document changed while it was being signed. Sign it again.".into());
+        }
         self.digital.just_signed = true;
-        Ok(signed)
+        Ok(ready.signed)
     }
 
     // ---------- drawing ----------
@@ -659,6 +746,54 @@ impl PdfView {
                 ),
             );
         }
+        let server = AppState::prefs(cx).timestamp_server.clone();
+        card = card.child(
+            row().child(label("Trusted time")).child(match &server {
+                Some(url) => Checkbox::new("pdf-sign-timestamp")
+                    .label(format!(
+                        "Add trusted time from {}",
+                        crate::timestamp::host(url)
+                    ))
+                    .checked(d.timestamp)
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        if let Some(d) = &mut this.digital.dialog {
+                            d.timestamp = *on;
+                            d.error = None;
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                None => div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Choose a timestamp service to add it."),
+                    )
+                    .child(
+                        Button::new("pdf-sign-tsa")
+                            .xsmall()
+                            .ghost()
+                            .label("Settings…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_digital(cx);
+                                cx.emit(PdfEvent::ManageIds);
+                            })),
+                    )
+                    .into_any_element(),
+            }),
+        );
+        if server.is_some() && d.timestamp {
+            card = card.child(div().text_xs().text_color(muted).pl(px(104.)).child(
+                "Shows when it was signed, so the signature stays good after the Digital ID \
+                 expires. Only a fingerprint of the signature is sent.",
+            ));
+        }
+        let busy = d.busy.as_ref().map(|(doing, _)| doing.clone());
         let note = if self.ann.is_dirty() {
             "Signing saves the file. What you've added is saved first, and is part of what you sign."
         } else {
@@ -668,6 +803,9 @@ impl PdfView {
             .child(div().text_xs().text_color(muted).child(note))
             .when_some(d.error.clone(), |c, e| {
                 c.child(div().text_color(danger).child(e))
+            })
+            .when_some(busy.clone(), |c, doing| {
+                c.child(div().text_color(muted).child(doing))
             })
             .child(
                 div()
@@ -680,6 +818,7 @@ impl PdfView {
                             .small()
                             .outline()
                             .label("Sign & Save As…")
+                            .disabled(busy.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.sign_and_save(true, cx))),
                     )
                     .child(
@@ -687,6 +826,7 @@ impl PdfView {
                             .small()
                             .primary()
                             .label("Sign & Save")
+                            .disabled(busy.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.sign_and_save(false, cx))),
                     ),
             );

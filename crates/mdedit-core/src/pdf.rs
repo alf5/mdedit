@@ -34,17 +34,22 @@ use hayro::{PixmapSettings, RenderCache, RenderSettings};
 mod annot;
 mod sign;
 mod signature;
+mod timestamp;
+mod trust;
 mod write;
 
 pub use annot::{
     Editable, Item, Kind, MAX_SIZE, MIN_SIZE, SaveError, check, flatten, save, text_width,
 };
 pub use sign::{
-    DigitalId, IdError, KeyKind, Look, SignError, SignSpec, SignTime, sign, sign_preview,
+    DigitalId, IdError, KeyKind, Look, SignError, SignSpec, SignTime, Stamp, sign, sign_preview,
+    sign_with,
 };
 pub use signature::{
     Changes, Check, Signature, Signer, Status, certification, describe_certificate,
 };
+pub use timestamp::{REQUEST_TYPE, Timestamp, request as timestamp_request, token_from_reply};
+pub use trust::{CertPath, Trust, certificate_is_issuer, read_certificate};
 
 /// The largest side of a drawn page, in pixels. Past this a page costs more
 /// memory than any screen can show.

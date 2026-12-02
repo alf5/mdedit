@@ -31,7 +31,7 @@ exmex = "0.21"
 hayro = "0.9"
 # Reading and checking PDF signatures (CMS / X.509), all pure Rust.
 cms = { version = "0.2", features = ["builder"] }
-x509-cert = { version = "0.2", features = ["builder"] }
+x509-cert = { version = "0.2", features = ["builder", "pem"] }
 der = { version = "0.7", features = ["alloc", "oid"] }
 rsa = { version = "0.9", features = ["sha2"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
@@ -42,6 +42,8 @@ sha2 = { version = "0.10", features = ["oid"] }
 p12-keystore = "0.2"
 rand_core = { version = "0.6", features = ["getrandom"] }
 jiff = "0.2"
+x509-tsp = "0.1"
+cmpv2 = "0.2"
 
 [dev-dependencies]
 # Builds the small PDFs the viewer's tests read.

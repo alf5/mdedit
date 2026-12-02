@@ -105,7 +105,8 @@ pub struct Prefs {
     /// strokes, fitted to a box one unit high.
     pub signature: Option<Vec<Vec<[f32; 2]>>>,
     /// Digital IDs trusted to be who they say: SHA-256 fingerprints of
-    /// their certificates, lowercase hex.
+    /// their certificates, lowercase hex. Kept from before trusted
+    /// certificates were kept whole (in the config folder's `trusted`).
     pub trusted_ids: Vec<String>,
     /// The Digital ID to sign with unless another is picked: its
     /// fingerprint.
@@ -114,6 +115,11 @@ pub struct Prefs {
     /// whether it showed the drawn signature.
     pub sign_reason: Option<String>,
     pub sign_drawn: bool,
+    /// The timestamp service to ask for trusted time when signing (its
+    /// URL); none until the person sets one.
+    pub timestamp_server: Option<String>,
+    /// Whether the last signature asked for trusted time.
+    pub sign_timestamp: bool,
 }
 
 impl Default for Prefs {
@@ -139,6 +145,8 @@ impl Default for Prefs {
             default_id: None,
             sign_reason: None,
             sign_drawn: true,
+            timestamp_server: None,
+            sign_timestamp: false,
         }
     }
 }

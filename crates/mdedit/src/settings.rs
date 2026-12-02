@@ -14,10 +14,12 @@ use crate::digital_ids::IdsPanel;
 use crate::editor::style::hsla;
 use crate::state::AppState;
 use crate::theme::{MONO_FONT, SERIF_FONT, UI_FONT};
+use crate::trusted::TrustPanel;
 
 pub struct SettingsPage {
     focus: FocusHandle,
     ids: Entity<IdsPanel>,
+    trusted: Entity<TrustPanel>,
     scroll: ScrollHandle,
     /// Scroll to the Digital IDs once they're laid out.
     show_ids: bool,
@@ -42,6 +44,7 @@ impl SettingsPage {
         SettingsPage {
             focus: cx.focus_handle(),
             ids: cx.new(IdsPanel::new),
+            trusted: cx.new(TrustPanel::new),
             scroll: ScrollHandle::new(),
             show_ids: false,
         }
@@ -464,6 +467,14 @@ impl Render for SettingsPage {
                         )
                         .child(ids_marker)
                         .child(self.ids.clone()),
+                    )
+                    .child(
+                        Self::section(
+                            "Trusted Certificates",
+                            "Signatures by these show as verified. An issuer here vouches for every Digital ID it issued; your own Digital IDs are always trusted.",
+                            cx,
+                        )
+                        .child(self.trusted.clone()),
                     )
                     .child(
                         Self::section("About", "", cx).child(

@@ -19,6 +19,8 @@ mod settings;
 mod single;
 mod state;
 mod theme;
+mod timestamp;
+mod trusted;
 mod workspace;
 
 use std::path::PathBuf;

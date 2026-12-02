@@ -227,12 +227,17 @@ impl PdfView {
 
     /// The file with the items in it, for saving.
     pub fn bytes_to_save(&mut self, cx: &mut Context<Self>) -> Result<Vec<u8>, String> {
+        let bytes = self.unsigned_bytes(cx)?;
+        // Signed as the last step, so the signature covers the rest.
+        self.sign_if_asked(bytes)
+    }
+
+    /// The file with what's been added, before any signing.
+    pub(super) fn unsigned_bytes(&mut self, cx: &mut Context<Self>) -> Result<Vec<u8>, String> {
         self.finish_edit(cx);
         self.ann.saveable.map_err(|e| e.to_string())?;
         let base = self.ann.base.as_ref().unwrap_or(&self.bytes);
-        let bytes = mdedit_core::pdf::save(base, &self.ann.items).map_err(|e| e.to_string())?;
-        // Signed as the last step, so the signature covers the rest.
-        self.sign_if_asked(bytes)
+        mdedit_core::pdf::save(base, &self.ann.items).map_err(|e| e.to_string())
     }
 
     /// Ask before making the items permanent.

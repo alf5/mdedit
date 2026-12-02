@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -36,6 +36,9 @@ pub struct IdsPanel {
     /// Asking before removing this one (by fingerprint).
     removing: Option<String>,
     error: Option<String>,
+    /// The timestamp service's address (made when first drawn).
+    server: Option<(Entity<InputState>, Subscription)>,
+    server_error: Option<String>,
 }
 
 impl IdsPanel {
@@ -46,11 +49,49 @@ impl IdsPanel {
             import: None,
             removing: None,
             error: None,
+            server: None,
+            server_error: None,
         }
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.ids = AppState::ids(cx).map(|s| s.list()).unwrap_or_default();
+        // One's own IDs are trusted.
+        AppState::trust_changed(cx);
+        cx.notify();
+    }
+
+    /// The timestamp service field, made the first time it's drawn.
+    fn server_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some((input, _)) = &self.server {
+            return input.clone();
+        }
+        let input = Self::input(window, cx, "http://timestamp.digicert.com", false);
+        if let Some(url) = AppState::prefs(cx).timestamp_server.clone() {
+            input.update(cx, |i, cx| i.set_value(url, window, cx));
+        }
+        let sub = cx.subscribe(&input, |this, input, ev: &InputEvent, cx| {
+            if let InputEvent::Change = ev {
+                let url = input.read(cx).value().trim().to_string();
+                this.set_server(&url, cx);
+            }
+        });
+        self.server = Some((input.clone(), sub));
+        input
+    }
+
+    /// Keep the timestamp service's address, if it is one (empty: none).
+    fn set_server(&mut self, url: &str, cx: &mut Context<Self>) {
+        let problem = (!url.is_empty())
+            .then(|| crate::timestamp::url_problem(url))
+            .flatten();
+        if let Some(problem) = problem {
+            self.server_error = Some(problem.into());
+        } else {
+            self.server_error = None;
+            let url = (!url.is_empty()).then(|| url.to_string());
+            AppState::update_prefs(cx, |p| p.timestamp_server = url);
+        }
         cx.notify();
     }
 
@@ -266,6 +307,16 @@ impl IdsPanel {
     }
 
     #[cfg(test)]
+    pub fn server_error(&self) -> Option<&str> {
+        self.server_error.as_deref()
+    }
+
+    #[cfg(test)]
+    pub fn type_server(&mut self, url: &str, cx: &mut Context<Self>) {
+        self.set_server(url, cx)
+    }
+
+    #[cfg(test)]
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
@@ -277,7 +328,8 @@ impl IdsPanel {
 }
 
 impl Render for IdsPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let server = self.server_input(window, cx);
         let theme = cx.theme();
         let (muted, border, danger) = (theme.muted_foreground, theme.border, theme.danger);
         let default = AppState::prefs(cx).default_id.clone();
@@ -533,6 +585,35 @@ impl Render for IdsPanel {
         out.when_some(self.error.clone(), |d, e| {
             d.child(div().text_sm().text_color(danger).child(e))
         })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .pt(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .w(px(140.))
+                                .flex_none()
+                                .text_sm()
+                                .child("Timestamp service"),
+                        )
+                        .child(div().flex_1().child(Input::new(&server).small())),
+                )
+                .child(div().pl(px(150.)).text_xs().text_color(muted).child(
+                    "For trusted time on your signatures, which keeps them good after your \
+                         Digital ID expires. Signing then asks this service for the time, sending \
+                         only a fingerprint of the signature. Leave it empty to sign without.",
+                ))
+                .when_some(self.server_error.clone(), |d, e| {
+                    d.child(div().pl(px(150.)).text_sm().text_color(danger).child(e))
+                }),
+        )
     }
 }
 
@@ -586,6 +667,34 @@ mod tests {
                 .unlock(&fp, "long enough")
                 .is_ok()
         }));
+
+        // The timestamp service: an address, or nothing.
+        panel.update(cx, |p, cx| p.type_server("timestamp.digicert.com", cx));
+        assert!(panel.read_with(cx, |p, _| p.server_error().is_some()));
+        panel.update(cx, |p, cx| {
+            p.type_server("https://timestamp.digicert.com", cx)
+        });
+        assert!(panel.read_with(cx, |p, _| {
+            p.server_error().is_some_and(|e| e.contains("try http://"))
+        }));
+        assert_eq!(
+            cx.update(|_, cx| AppState::prefs(cx).timestamp_server.clone()),
+            None
+        );
+        panel.update(cx, |p, cx| {
+            p.type_server("http://timestamp.digicert.com", cx)
+        });
+        assert!(panel.read_with(cx, |p, _| p.server_error().is_none()));
+        assert_eq!(
+            cx.update(|_, cx| AppState::prefs(cx).timestamp_server.clone())
+                .as_deref(),
+            Some("http://timestamp.digicert.com")
+        );
+        panel.update(cx, |p, cx| p.type_server("", cx));
+        assert_eq!(
+            cx.update(|_, cx| AppState::prefs(cx).timestamp_server.clone()),
+            None
+        );
 
         panel.update(cx, |p, cx| p.remove_now(&fp, cx));
         assert!(panel.read_with(cx, |p, _| p.ids().is_empty()));

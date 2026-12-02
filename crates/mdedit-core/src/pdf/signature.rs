@@ -33,6 +33,9 @@ use sha2::Digest as _;
 use x509_cert::Certificate;
 use x509_cert::name::Name as DName;
 
+use super::timestamp::Timestamp;
+use super::trust::{CertPath, Hash, Trust, hex, verify_prehash};
+
 use super::{Document, decode_text};
 
 /// Signature fields one document may have before the rest are ignored.
@@ -131,16 +134,28 @@ pub struct Signature {
     /// The certification in force when it was signed, as the version it
     /// signed has it (see `certifies`).
     pub allows: Option<u8>,
-    /// It carries a timestamp from a timestamp service (not yet checked).
-    pub timestamped: bool,
+    /// A timestamp from a timestamp service, checked.
+    pub timestamp: Option<Timestamp>,
+    /// The signer's certificate and the issuers it was shown to come from.
+    pub path: CertPath,
+    /// When the signer's certificate is valid, in seconds since 1970.
+    pub valid: Option<(i64, i64)>,
+    /// The signer's certificate (DER), for trusting it.
+    pub certificate: Option<Vec<u8>>,
 }
 
 /// How a signature stands, all things considered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     /// Unchanged since signing (or changed only in ways the signer
-    /// allowed: `changed`), by someone trusted or not.
-    Good { trusted: bool, changed: bool },
+    /// allowed: `changed`), by someone trusted or not. `note` says why the
+    /// identity can't be vouched for beyond not being trusted (an expired
+    /// Digital ID, say).
+    Good {
+        trusted: bool,
+        changed: bool,
+        note: Option<String>,
+    },
     /// Broken, or changed in a way the signer didn't allow. Says how.
     Bad(String),
     /// Can't be checked.
@@ -148,8 +163,23 @@ pub enum Status {
 }
 
 impl Signature {
-    /// How this signature stands, given which certificates are trusted.
-    pub fn status(&self, trusted: impl Fn(&str) -> bool) -> Status {
+    /// How this signature stands now, given which certificates are trusted.
+    pub fn status(&self, trust: &Trust) -> Status {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        self.status_at(trust, now)
+    }
+
+    /// When it was signed, by a timestamp that checks out from a service
+    /// that is recognised (seconds since 1970).
+    pub fn trusted_time(&self, trust: &Trust) -> Option<i64> {
+        let ts = self.timestamp.as_ref()?;
+        (ts.check == Check::Valid && (ts.known || trust.vouches_for(&ts.path))).then_some(ts.at)
+    }
+
+    /// How this signature stands at `now` (seconds since 1970).
+    pub fn status_at(&self, trust: &Trust, now: i64) -> Status {
         match &self.check {
             Check::Broken(why) => return Status::Bad(why.clone()),
             Check::Unsupported(why) => return Status::Unknown(why.clone()),
@@ -186,13 +216,39 @@ impl Signature {
                     .into(),
             );
         }
-        let trusted = self
-            .signer
-            .as_ref()
-            .is_some_and(|s| trusted(&s.fingerprint));
+        // Was the Digital ID valid when it signed? A trusted time says when
+        // that was; without one, all that can be known is whether it is
+        // valid now.
+        let mut note = None;
+        if let (Some((from, to)), Some(signer)) = (self.valid, &self.signer) {
+            match self.trusted_time(trust) {
+                Some(at) if at < from || at > to => {
+                    return Status::Bad(format!(
+                        "It was signed when its Digital ID wasn't valid (valid {} to {}).",
+                        signer.valid_from, signer.valid_to
+                    ));
+                }
+                Some(_) => {}
+                None if now > to => {
+                    note = Some(format!(
+                        "its Digital ID expired on {}, and no trusted time shows it was signed \
+                         before then",
+                        signer.valid_to
+                    ));
+                }
+                None if now < from => {
+                    note = Some(format!(
+                        "its Digital ID isn't valid until {}",
+                        signer.valid_from
+                    ));
+                }
+                None => {}
+            }
+        }
         Status::Good {
-            trusted,
+            trusted: note.is_none() && trust.vouches_for(&self.path),
             changed: l.any(),
+            note,
         }
     }
 
@@ -275,7 +331,10 @@ impl Document {
             later: Changes::default(),
             certifies: None,
             allows: None,
-            timestamped: false,
+            timestamp: None,
+            path: CertPath::default(),
+            valid: None,
+            certificate: None,
         };
         let range: Vec<i64> = dict
             .get::<Array<'_>>(b"ByteRange")
@@ -360,7 +419,10 @@ impl Document {
         match verify_cms(&contents, &parts) {
             Ok(v) => {
                 sig.signer = Some(v.signer);
-                sig.timestamped = v.timestamped;
+                sig.timestamp = v.timestamp;
+                sig.path = v.path;
+                sig.valid = v.valid;
+                sig.certificate = Some(v.certificate);
                 if sig.signed_at.is_none() {
                     sig.signed_at = v.signing_time;
                 }
@@ -518,98 +580,57 @@ fn pdf_date(m: &str) -> Option<String> {
 struct Verified {
     signer: Signer,
     signing_time: Option<String>,
-    timestamped: bool,
+    path: CertPath,
+    valid: Option<(i64, i64)>,
+    certificate: Vec<u8>,
+    timestamp: Option<Timestamp>,
 }
 
 const MESSAGE_DIGEST: &str = "1.2.840.113549.1.9.4";
 const SIGNING_TIME: &str = "1.2.840.113549.1.9.5";
-const TIMESTAMP_TOKEN: &str = "1.2.840.113549.1.9.16.2.14";
+pub(super) const TIMESTAMP_TOKEN: &str = "1.2.840.113549.1.9.16.2.14";
 const SIGNED_DATA: &str = "1.2.840.113549.1.7.2";
 
 fn oid(s: &str) -> Oid {
     Oid::new_unwrap(s)
 }
 
-#[derive(Clone, Copy)]
-enum Hash {
-    Sha1,
-    Sha256,
-    Sha384,
-    Sha512,
+/// A CMS signature, checked.
+pub(super) struct Checked {
+    /// The certificate it was made with.
+    pub cert: Certificate,
+    /// Every certificate it carries.
+    pub certs: Vec<Certificate>,
+    pub signing_time: Option<String>,
+    /// The signature value.
+    pub value: Vec<u8>,
+    /// A timestamp on it, as carried (not checked).
+    pub token: Option<Vec<u8>>,
 }
 
-impl Hash {
-    fn from_oid(o: &Oid) -> Option<Hash> {
-        Some(match o.to_string().as_str() {
-            "1.3.14.3.2.26" => Hash::Sha1,
-            "2.16.840.1.101.3.4.2.1" => Hash::Sha256,
-            "2.16.840.1.101.3.4.2.2" => Hash::Sha384,
-            "2.16.840.1.101.3.4.2.3" => Hash::Sha512,
-            _ => return None,
-        })
-    }
-
-    fn digest(self, parts: &[&[u8]]) -> Vec<u8> {
-        fn run<D: sha2::Digest>(parts: &[&[u8]]) -> Vec<u8> {
-            let mut h = D::new();
-            for p in parts {
-                h.update(p);
-            }
-            h.finalize().to_vec()
-        }
-        match self {
-            Hash::Sha1 => run::<sha1::Sha1>(parts),
-            Hash::Sha256 => run::<sha2::Sha256>(parts),
-            Hash::Sha384 => run::<sha2::Sha384>(parts),
-            Hash::Sha512 => run::<sha2::Sha512>(parts),
-        }
-    }
-
-    fn pkcs1v15(self) -> rsa::Pkcs1v15Sign {
-        match self {
-            Hash::Sha1 => rsa::Pkcs1v15Sign::new::<sha1::Sha1>(),
-            Hash::Sha256 => rsa::Pkcs1v15Sign::new::<sha2::Sha256>(),
-            Hash::Sha384 => rsa::Pkcs1v15Sign::new::<sha2::Sha384>(),
-            Hash::Sha512 => rsa::Pkcs1v15Sign::new::<sha2::Sha512>(),
-        }
-    }
-}
-
-/// Check a CMS signature over `parts`. On failure, what went wrong and,
-/// when it got that far, who it claims to be from.
+/// Check the (first) signature in `signed` over `parts`. On failure, what
+/// went wrong and, when it got that far, who it claims to be from.
 // Called once per signature, so a large error costs nothing.
 #[allow(clippy::result_large_err)]
-fn verify_cms(der: &[u8], parts: &[&[u8]]) -> Result<Verified, (Check, Option<Signer>)> {
+pub(super) fn check_signed_data(
+    signed: &SignedData,
+    parts: &[&[u8]],
+) -> Result<Checked, (Check, Option<Signer>)> {
     let broken = |why: &str| (Check::Broken(why.into()), None);
-    let unsupported = |why: &str| (Check::Unsupported(why.into()), None);
-    // The hole is padded with zeros after the signature.
-    let mut reader = SliceReader::new(der).map_err(|_| broken("It holds no signature."))?;
-    let info =
-        ContentInfo::decode(&mut reader).map_err(|_| broken("Its signature can't be read."))?;
-    let _ = reader.remaining_len();
-    if info.content_type != oid(SIGNED_DATA) {
-        return Err(unsupported(
-            "Its signature is of a kind that can't be checked.",
-        ));
-    }
-    let signed = info
-        .content
-        .decode_as::<SignedData>()
-        .map_err(|_| broken("Its signature can't be read."))?;
     let signer_info = signed
         .signer_infos
         .0
         .iter()
         .next()
         .ok_or_else(|| broken("It holds no signature."))?;
-    let certs: Vec<&Certificate> = signed
+    let certs: Vec<Certificate> = signed
         .certificates
         .as_ref()
         .map(|set| {
             set.0
                 .iter()
                 .filter_map(|c| match c {
-                    cms::cert::CertificateChoices::Certificate(c) => Some(c),
+                    cms::cert::CertificateChoices::Certificate(c) => Some(c.clone()),
                     _ => None,
                 })
                 .collect()
@@ -626,8 +647,9 @@ fn verify_cms(der: &[u8], parts: &[&[u8]]) -> Result<Verified, (Check, Option<Si
                 subject_key_id(c).is_some_and(|k| k == ski.0.as_bytes())
             }
         })
+        .cloned()
         .ok_or_else(|| broken("It doesn't include the certificate it was made with."))?;
-    let signer = describe(cert);
+    let signer = describe(&cert);
     let with_signer = |check: Check| (check, Some(signer.clone()));
     let hash = Hash::from_oid(&signer_info.digest_alg.oid).ok_or_else(|| {
         with_signer(Check::Unsupported(
@@ -663,75 +685,64 @@ fn verify_cms(der: &[u8], parts: &[&[u8]]) -> Result<Verified, (Check, Option<Si
         }
         None => content,
     };
-    let signature = signer_info.signature.as_bytes();
-    let spki = &cert.tbs_certificate.subject_public_key_info;
-    let key_alg = spki.algorithm.oid.to_string();
-    let ok = match key_alg.as_str() {
-        // RSA; PSS signatures name their own algorithm and aren't handled.
-        "1.2.840.113549.1.1.1" => {
-            let sig_alg = signer_info.signature_algorithm.oid.to_string();
-            if sig_alg == "1.2.840.113549.1.1.10" {
-                return Err(with_signer(Check::Unsupported(
-                    "It uses RSA-PSS, which can't be checked yet.".into(),
-                )));
-            }
-            use rsa::pkcs8::DecodePublicKey as _;
-            let key = spki
-                .to_der()
-                .ok()
-                .and_then(|d| rsa::RsaPublicKey::from_public_key_der(&d).ok())
-                .ok_or_else(|| {
-                    with_signer(Check::Broken("Its certificate's key can't be read.".into()))
-                })?;
-            key.verify(hash.pkcs1v15(), &message, signature).is_ok()
-        }
-        // Elliptic curves: P-256 and P-384.
-        "1.2.840.10045.2.1" => {
-            use p256::ecdsa::signature::hazmat::PrehashVerifier as _;
-            let curve = spki
-                .algorithm
-                .parameters
-                .as_ref()
-                .and_then(|p| p.decode_as::<Oid>().ok())
-                .map(|o| o.to_string());
-            let point = spki.subject_public_key.raw_bytes();
-            match curve.as_deref() {
-                Some("1.2.840.10045.3.1.7") => {
-                    let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(point);
-                    let sig = p256::ecdsa::Signature::from_der(signature);
-                    matches!((key, sig), (Ok(k), Ok(s)) if k.verify_prehash(&message, &s).is_ok())
-                }
-                Some("1.3.132.0.34") => {
-                    let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(point);
-                    let sig = p384::ecdsa::Signature::from_der(signature);
-                    matches!((key, sig), (Ok(k), Ok(s)) if k.verify_prehash(&message, &s).is_ok())
-                }
-                _ => {
-                    return Err(with_signer(Check::Unsupported(
-                        "It uses a kind of key that can't be checked yet.".into(),
-                    )));
-                }
-            }
-        }
-        _ => {
-            return Err(with_signer(Check::Unsupported(
-                "It uses a kind of key that can't be checked yet.".into(),
-            )));
-        }
-    };
+    let value = signer_info.signature.as_bytes();
+    let ok = verify_prehash(
+        &cert.tbs_certificate.subject_public_key_info,
+        &signer_info.signature_algorithm.oid,
+        hash,
+        &message,
+        value,
+    )
+    .map_err(with_signer)?;
     if !ok {
         return Err(with_signer(Check::Broken(
             "Its signature doesn't match its certificate.".into(),
         )));
     }
-    let timestamped = signer_info
+    let token = signer_info
         .unsigned_attrs
         .as_ref()
-        .is_some_and(|u| u.iter().any(|a| a.oid == oid(TIMESTAMP_TOKEN)));
-    Ok(Verified {
-        signer,
+        .and_then(|u| u.iter().find(|a| a.oid == oid(TIMESTAMP_TOKEN)))
+        .and_then(|a| a.values.iter().next())
+        .and_then(|v| v.to_der().ok());
+    Ok(Checked {
+        cert,
+        certs,
         signing_time,
-        timestamped,
+        value: value.to_vec(),
+        token,
+    })
+}
+
+/// Check a PDF signature's CMS over `parts`.
+#[allow(clippy::result_large_err)]
+fn verify_cms(der: &[u8], parts: &[&[u8]]) -> Result<Verified, (Check, Option<Signer>)> {
+    let broken = |why: &str| (Check::Broken(why.into()), None);
+    let unsupported = |why: &str| (Check::Unsupported(why.into()), None);
+    // The hole is padded with zeros after the signature.
+    let mut reader = SliceReader::new(der).map_err(|_| broken("It holds no signature."))?;
+    let info =
+        ContentInfo::decode(&mut reader).map_err(|_| broken("Its signature can't be read."))?;
+    let _ = reader.remaining_len();
+    if info.content_type != oid(SIGNED_DATA) {
+        return Err(unsupported(
+            "Its signature is of a kind that can't be checked.",
+        ));
+    }
+    let signed = info
+        .content
+        .decode_as::<SignedData>()
+        .map_err(|_| broken("Its signature can't be read."))?;
+    let c = check_signed_data(&signed, parts)?;
+    let v = &c.cert.tbs_certificate.validity;
+    let secs = |t: x509_cert::time::Time| t.to_unix_duration().as_secs() as i64;
+    Ok(Verified {
+        signer: describe(&c.cert),
+        signing_time: c.signing_time,
+        path: CertPath::of(&c.cert, &c.certs),
+        valid: Some((secs(v.not_before), secs(v.not_after))),
+        certificate: c.cert.to_der().unwrap_or_default(),
+        timestamp: c.token.map(|t| super::timestamp::check(&t, &c.value)),
     })
 }
 
@@ -779,10 +790,6 @@ pub(super) fn describe(cert: &Certificate) -> Signer {
         valid_to: day(tbs.validity.not_after),
         fingerprint,
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The first value of attribute `oid` in a name, as text.
@@ -1260,8 +1267,8 @@ mod tests {
         (sigs, certified)
     }
 
-    fn nobody(_: &str) -> bool {
-        false
+    fn nobody() -> Trust {
+        Trust::default()
     }
 
     #[test]
@@ -1289,18 +1296,20 @@ mod tests {
             assert!(!s.later.any());
             assert_eq!(certified, None);
             assert_eq!(
-                s.status(nobody),
+                s.status(&nobody()),
                 Status::Good {
                     trusted: false,
-                    changed: false
+                    changed: false,
+                    note: None,
                 }
             );
             let fp = signer.fingerprint.clone();
             assert_eq!(
-                s.status(|f| f == fp),
+                s.status(&Trust::new([fp.to_string()], [])),
                 Status::Good {
                     trusted: true,
-                    changed: false
+                    changed: false,
+                    note: None,
                 }
             );
         }
@@ -1318,7 +1327,7 @@ mod tests {
             sigs[0].check,
             Check::Broken("The document was changed after it was signed.".into())
         );
-        assert!(matches!(sigs[0].status(nobody), Status::Bad(_)));
+        assert!(matches!(sigs[0].status(&nobody()), Status::Bad(_)));
         // Still says who it claims to be from.
         assert_eq!(sigs[0].who(), "Test Signer");
     }
@@ -1345,7 +1354,7 @@ mod tests {
                 },
                 "{file}"
             );
-            match s.status(nobody) {
+            match s.status(&nobody()) {
                 Status::Good { changed, .. } => assert!(allowed && changed, "{file}"),
                 Status::Bad(why) => assert!(!allowed, "{file}: {why}"),
                 other => panic!("{file}: {other:?}"),
@@ -1369,7 +1378,7 @@ mod tests {
         let (sigs, _) = signatures(&flat);
         assert!(sigs[0].later.pages);
         assert_eq!(
-            sigs[0].status(nobody),
+            sigs[0].status(&nobody()),
             Status::Bad("The pages were changed after it was signed.".into())
         );
     }
@@ -1474,13 +1483,13 @@ mod tests {
         assert_eq!(sigs[0].allows, Some(1), "as signed");
         assert_eq!(certification(&sigs), Some(1));
         assert!(sigs[0].later.document);
-        assert!(matches!(sigs[0].status(nobody), Status::Bad(_)));
+        assert!(matches!(sigs[0].status(&nobody()), Status::Bad(_)));
         // And comments added on top are judged by the signed lock too.
         let tick = Item::new(0, Kind::Tick, (100., 100.), 20.);
         let added = Arc::new(save(&unlocked, &[tick]).unwrap());
         let (sigs, certified) = signatures(&added);
         assert_eq!(certified, Some(1));
-        assert!(matches!(sigs[0].status(nobody), Status::Bad(_)));
+        assert!(matches!(sigs[0].status(&nobody()), Status::Bad(_)));
     }
 
     #[test]
@@ -1497,7 +1506,7 @@ mod tests {
         assert!(sigs[0].later.document, "{:?}", sigs[0].later);
         assert!(!sigs[0].later.pages);
         assert_eq!(
-            sigs[0].status(nobody),
+            sigs[0].status(&nobody()),
             Status::Bad(
                 "The document's settings, attachments or scripts were changed after it was \
                  signed."
@@ -1629,10 +1638,13 @@ mod tests {
             later: gone,
             certifies: None,
             allows: None,
-            timestamped: false,
+            timestamp: None,
+            path: CertPath::default(),
+            valid: None,
+            certificate: None,
         };
         assert_eq!(
-            s.status(nobody),
+            s.status(&nobody()),
             Status::Bad("A signature was removed after it was signed.".into())
         );
         // Cut short: can't tell, so it doesn't say unchanged.
@@ -1642,7 +1654,7 @@ mod tests {
             later: then.against(&big),
             ..s
         };
-        assert!(matches!(s.status(nobody), Status::Unknown(_)));
+        assert!(matches!(s.status(&nobody()), Status::Unknown(_)));
     }
 
     #[test]

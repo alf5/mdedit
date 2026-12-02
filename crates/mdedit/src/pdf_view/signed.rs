@@ -10,7 +10,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mdedit_core::pdf::{Signature, Status};
+use mdedit_core::pdf::{Check, Signature, Status};
 
 use super::annotate::Tool;
 use super::{PdfEvent, PdfView};
@@ -46,11 +46,6 @@ impl Signed {
         self.viewing = None;
         self.asking = None;
     }
-}
-
-/// Is the Digital ID with this fingerprint trusted?
-fn trusted(cx: &App, fingerprint: &str) -> bool {
-    AppState::is_trusted(cx, fingerprint)
 }
 
 /// Is it one of the person's own?
@@ -91,6 +86,7 @@ fn look(s: &Status, cx: &App) -> (&'static str, Hsla, String) {
         Status::Good {
             trusted: true,
             changed,
+            ..
         } => (
             "✓",
             theme.success,
@@ -103,15 +99,19 @@ fn look(s: &Status, cx: &App) -> (&'static str, Hsla, String) {
         Status::Good {
             trusted: false,
             changed,
-        } => (
-            "!",
-            theme.warning,
-            if *changed {
-                "identity not verified · changed since only in ways the signer allowed".into()
-            } else {
-                "identity not verified".into()
-            },
-        ),
+            note,
+        } => {
+            let why = note.as_deref().unwrap_or("identity not verified");
+            (
+                "!",
+                theme.warning,
+                if *changed {
+                    format!("{why} · changed since only in ways the signer allowed")
+                } else {
+                    why.to_string()
+                },
+            )
+        }
         Status::Unknown(why) => ("?", theme.muted_foreground, why.clone()),
         Status::Bad(why) => ("✕", theme.danger, why.clone()),
     }
@@ -149,7 +149,7 @@ impl PdfView {
 
     pub fn status_of(&self, i: usize, cx: &App) -> Option<Status> {
         let s = self.signed.list.get(i)?;
-        Some(s.status(|f| trusted(cx, f)))
+        Some(s.status(&AppState::trust(cx)))
     }
 
     /// Show the document as signature `i` signed it.
@@ -489,13 +489,37 @@ impl Render for SignatureList {
                         ),
                 )
                 .child(div().text_xs().child(words));
-            if let Some(t) = &s.signed_at {
-                let clock = if s.timestamped {
-                    " (includes a timestamp, not yet checked)"
-                } else {
-                    " (by the signer's clock)"
-                };
-                card = card.child(fact("Signed", format!("{t}{clock}")));
+            let trust = AppState::trust(cx);
+            let mut trust_service = None;
+            match (&s.timestamp, s.trusted_time(&trust)) {
+                (Some(ts), Some(_)) => {
+                    card = card.child(fact(
+                        "Signed",
+                        format!("{} (trusted time from {})", ts.shown, ts.service),
+                    ));
+                }
+                (ts, _) => {
+                    if let Some(t) = &s.signed_at {
+                        card = card.child(fact("Signed", format!("{t} (by the signer's clock)")));
+                    }
+                    match ts.as_ref().map(|ts| (ts, &ts.check)) {
+                        Some((ts, Check::Valid)) => {
+                            card = card.child(fact(
+                                "Timestamp:",
+                                format!(
+                                    "{} from {}, a timestamp service mdedit doesn't recognise",
+                                    ts.shown, ts.service
+                                ),
+                            ));
+                            trust_service = ts.certificate.clone();
+                        }
+                        Some((_, Check::Broken(why) | Check::Unsupported(why))) => {
+                            card =
+                                card.child(fact("Its timestamp doesn't check out:", why.clone()));
+                        }
+                        None => {}
+                    }
+                }
             }
             if let Some(r) = &s.reason {
                 card = card.child(fact("Reason:", r.clone()));
@@ -528,10 +552,14 @@ impl Render for SignatureList {
             let is_trusted = s
                 .signer
                 .as_ref()
-                .is_some_and(|sg| trusted(cx, &sg.fingerprint));
+                .is_some_and(|sg| trust.trusts(&sg.fingerprint));
             let fingerprint = s.signer.as_ref().map(|sg| sg.fingerprint.clone());
             let mine = fingerprint.as_deref().is_some_and(|f| own(cx, f));
-            let fingerprint = fingerprint.filter(|_| !mine);
+            // Trusted through an issuer: nothing to trust or stop trusting
+            // here.
+            let through_issuer = !mine && !is_trusted && trust.vouches_for(&s.path);
+            let fingerprint = fingerprint.filter(|_| !mine && !through_issuer);
+            let certificate = s.certificate.clone();
             let pdf_view = pdf.clone();
             let pdf_trust = pdf.clone();
             let showing = viewing == Some(i);
@@ -568,6 +596,14 @@ impl Render for SignatureList {
                                 .child("One of your Digital IDs"),
                         )
                     })
+                    .when(through_issuer, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Issued by someone you trust"),
+                        )
+                    })
                     .when_some(fingerprint, |d, fp| {
                         d.child(
                             Button::new(("pdf-sig-trust", i))
@@ -585,15 +621,44 @@ impl Render for SignatureList {
                                     "Only if you know this Digital ID is theirs: say they gave \
                                      you its fingerprint"
                                 })
-                                .on_click(move |_, _, cx| {
-                                    AppState::update_prefs(cx, |p| {
-                                        if is_trusted {
-                                            p.trusted_ids.retain(|f| *f != fp);
-                                        } else if !p.trusted_ids.contains(&fp) {
-                                            p.trusted_ids.push(fp.clone());
-                                        }
-                                    });
+                                .on_click(move |_, window, cx| {
+                                    let result = if is_trusted {
+                                        stop_trusting(&fp, cx)
+                                    } else {
+                                        start_trusting(certificate.as_deref(), cx)
+                                    };
+                                    if let Err(e) = result {
+                                        use gpui_kit::component::WindowExt as _;
+                                        window.push_notification(
+                                            gpui_kit::component::notification::Notification::error(
+                                                e,
+                                            ),
+                                            cx,
+                                        );
+                                    }
                                     pdf_trust.update(cx, |_, cx| cx.notify());
+                                }),
+                        )
+                    })
+                    .when_some(trust_service, |d, der| {
+                        let pdf = pdf.clone();
+                        d.child(
+                            Button::new(("pdf-sig-trust-service", i))
+                                .xsmall()
+                                .ghost()
+                                .label("Trust This Timestamp Service")
+                                .tooltip("Count the times this service gives as trusted")
+                                .on_click(move |_, window, cx| {
+                                    if let Err(e) = start_trusting(Some(&der), cx) {
+                                        use gpui_kit::component::WindowExt as _;
+                                        window.push_notification(
+                                            gpui_kit::component::notification::Notification::error(
+                                                e,
+                                            ),
+                                            cx,
+                                        );
+                                    }
+                                    pdf.update(cx, |_, cx| cx.notify());
                                 }),
                         )
                     }),
@@ -602,6 +667,28 @@ impl Render for SignatureList {
         }
         col.into_any_element()
     }
+}
+
+/// Trust a certificate (DER): keep it with the trusted ones.
+fn start_trusting(certificate: Option<&[u8]>, cx: &mut App) -> Result<(), String> {
+    let der = certificate.ok_or("This signature's certificate can't be read.")?;
+    let store = AppState::trusted(cx).ok_or("There's nowhere to keep trusted certificates.")?;
+    store.add(der)?;
+    AppState::trust_changed(cx);
+    Ok(())
+}
+
+/// Stop trusting the certificate with this fingerprint, however it came to
+/// be trusted.
+fn stop_trusting(fingerprint: &str, cx: &mut App) -> Result<(), String> {
+    if let Some(store) = AppState::trusted(cx) {
+        store
+            .remove(fingerprint)
+            .map_err(|e| format!("Couldn't stop trusting it: {e}"))?;
+    }
+    AppState::update_prefs(cx, |p| p.trusted_ids.retain(|f| f != fingerprint));
+    AppState::trust_changed(cx);
+    Ok(())
 }
 
 /// A fingerprint in groups of four, so it can be read out and compared.

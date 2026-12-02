@@ -38,7 +38,7 @@ mod write;
 pub use annot::{
     Editable, Item, Kind, MAX_SIZE, MIN_SIZE, SaveError, check, flatten, save, text_width,
 };
-pub use signature::{Changes, Check, Signature, Signer, Status};
+pub use signature::{Changes, Check, Signature, Signer, Status, certification};
 
 /// The largest side of a drawn page, in pixels. Past this a page costs more
 /// memory than any screen can show.

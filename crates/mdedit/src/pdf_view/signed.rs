@@ -144,7 +144,7 @@ impl PdfView {
 
     pub fn status_of(&self, i: usize, cx: &App) -> Option<Status> {
         let s = self.signed.list.get(i)?;
-        Some(s.status(self.signed.certified, |f| trusted(cx, f)))
+        Some(s.status(|f| trusted(cx, f)))
     }
 
     /// Show the document as signature `i` signed it.
@@ -448,6 +448,12 @@ impl Render for SignatureList {
             if s.later.pages {
                 later.push("pages");
             }
+            if s.later.document {
+                later.push("settings, attachments or scripts");
+            }
+            if s.later.removed {
+                later.push("a signature removed");
+            }
             if s.later.comments {
                 later.push("comments");
             }
@@ -606,7 +612,8 @@ impl PdfView {
                 .spawn(async move {
                     let doc = mdedit_core::pdf::Document::open(bytes.clone(), &password).ok()?;
                     let list = doc.signatures(&bytes);
-                    Some((bytes, list, doc.certification()))
+                    let certified = mdedit_core::pdf::certification(&list);
+                    Some((bytes, list, certified))
                 })
                 .await;
             this.update(cx, |this, cx| {

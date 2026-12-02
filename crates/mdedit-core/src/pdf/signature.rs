@@ -12,20 +12,23 @@
 //!    signature's range ends; comparing it with the whole file says whether
 //!    pages, comments, form fields or further signatures changed.
 //! 3. Whether the signer allowed that: a certifying signature can permit
-//!    form filling, or comments too, or nothing.
+//!    form filling, or comments too, or nothing. The permission in force
+//!    for a signature is read from the version it signed, so a later
+//!    update can't loosen it.
 //!
 //! Who the signer *is* is a separate question of trust, which the caller
 //! answers (see [`Signature::status`]): a certificate anyone can make says
 //! nothing about identity until someone decides to trust it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use cms::content_info::ContentInfo;
 use cms::signed_data::{SignedData, SignerIdentifier};
 use der::asn1::ObjectIdentifier as Oid;
 use der::{Decode, Encode, Reader, SliceReader, Tag, Tagged};
-use hayro::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier};
+use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier};
+use hayro::hayro_syntax::xref::XRef;
 use sha2::Digest as _;
 use x509_cert::Certificate;
 use x509_cert::name::Name as DName;
@@ -36,11 +39,12 @@ use super::{Document, decode_text};
 const MAX_FIELDS: usize = 10_000;
 /// How deep the form field tree is followed.
 const MAX_FIELD_DEPTH: u32 = 32;
-/// Objects read to fingerprint one page or annotation, and how deep: the
-/// limits make the fingerprint of a hostile file cheap, not wrong (it is
-/// the same each time, so comparisons still hold).
-const HASH_BUDGET: usize = 20_000;
-const HASH_DEPTH: u32 = 12;
+/// Signatures checked in one document; past this the rest are ignored.
+const MAX_SIGNATURES: usize = 32;
+/// Objects read to fingerprint one version of a document, and how deeply
+/// nested. Past either, what changed can't be told, and is reported so.
+const HASH_BUDGET: usize = 1_000_000;
+const HASH_DEPTH: u32 = 256;
 
 /// Whether the signature itself checks out.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,17 +63,31 @@ pub enum Check {
 pub struct Changes {
     /// The pages' own drawing, their size or their number.
     pub pages: bool,
-    /// Comments: text, marks, ink, any annotation not part of a form.
+    /// What the document holds beyond its pages: which layers show,
+    /// attachments, scripts, form settings.
+    pub document: bool,
+    /// A signature that was there when this one was made has gone.
+    pub removed: bool,
+    /// Comments: text, marks, ink, any annotation not part of a form, and
+    /// form fields added or taken away.
     pub comments: bool,
-    /// Form fields filled in.
+    /// Form fields that were there filled in.
     pub forms: bool,
     /// Signed again by someone (or the same person).
     pub signatures: bool,
+    /// Too much to compare: whether it changed can't be told.
+    pub unknown: bool,
 }
 
 impl Changes {
     pub fn any(&self) -> bool {
-        self.pages || self.comments || self.forms || self.signatures
+        self.pages
+            || self.document
+            || self.removed
+            || self.comments
+            || self.forms
+            || self.signatures
+            || self.unknown
     }
 }
 
@@ -110,6 +128,9 @@ pub struct Signature {
     /// If this signature certifies the document, what it permits after:
     /// 1 nothing, 2 form filling and signing, 3 comments too.
     pub certifies: Option<u8>,
+    /// The certification in force when it was signed, as the version it
+    /// signed has it (see `certifies`).
+    pub allows: Option<u8>,
     /// It carries a timestamp from a timestamp service (not yet checked).
     pub timestamped: bool,
 }
@@ -127,19 +148,32 @@ pub enum Status {
 }
 
 impl Signature {
-    /// How this signature stands, given the document's certification (the
-    /// permission of its certifying signature, if any) and which
-    /// certificates are trusted.
-    pub fn status(&self, certified: Option<u8>, trusted: impl Fn(&str) -> bool) -> Status {
+    /// How this signature stands, given which certificates are trusted.
+    pub fn status(&self, trusted: impl Fn(&str) -> bool) -> Status {
         match &self.check {
             Check::Broken(why) => return Status::Bad(why.clone()),
             Check::Unsupported(why) => return Status::Unknown(why.clone()),
             Check::Valid => {}
         }
         let l = self.later;
-        let allows = certified.unwrap_or(3);
+        let allows = self.allows.unwrap_or(3);
+        if l.unknown {
+            return Status::Unknown(
+                "The document is too complex to tell what changed after it was signed.".into(),
+            );
+        }
         if l.pages {
             return Status::Bad("The pages were changed after it was signed.".into());
+        }
+        if l.removed {
+            return Status::Bad("A signature was removed after it was signed.".into());
+        }
+        if l.document {
+            return Status::Bad(
+                "The document's settings, attachments or scripts were changed after it was \
+                 signed."
+                    .into(),
+            );
         }
         if l.comments && allows < 3 {
             return Status::Bad(
@@ -177,34 +211,28 @@ impl Document {
         !self.signature_fields().is_empty()
     }
 
-    /// What the certifying signature permits after it (see
-    /// [`Signature::certifies`]), if the document is certified.
-    pub fn certification(&self) -> Option<u8> {
-        let xref = self.pdf.xref();
-        let catalog = xref.get::<Dict<'_>>(xref.root_id())?;
-        let sig = catalog
-            .get::<Dict<'_>>(b"Perms")?
-            .get::<Dict<'_>>(b"DocMDP")?;
-        Some(doc_mdp(&sig).unwrap_or(2))
-    }
-
     /// Every signature, checked. `bytes` are the file this was opened
     /// from.
     pub fn signatures(&self, bytes: &[u8]) -> Vec<Signature> {
-        let certifier = {
-            let xref = self.pdf.xref();
-            xref.get::<Dict<'_>>(xref.root_id()).and_then(|c| {
-                c.get::<Dict<'_>>(b"Perms")?
-                    .get_ref(b"DocMDP")
-                    .map(|r| ObjectIdentifier::new(r.obj_number, r.gen_number))
-            })
+        let mut versions = Versions {
+            bytes,
+            now: None,
+            signed: HashMap::new(),
         };
+        let mut seen = HashSet::new();
         let mut out = Vec::new();
         for (field, id) in self.signature_fields() {
+            if out.len() >= MAX_SIGNATURES {
+                break;
+            }
+            // Fields sharing one signature are one signature.
+            if !seen.insert(id) {
+                continue;
+            }
             let Some(dict) = self.pdf.xref().get::<Dict<'_>>(id) else {
                 continue;
             };
-            out.push(self.check_one(bytes, field, id, &dict, certifier == Some(id)));
+            out.push(self.check_one(&mut versions, field, id, &dict));
         }
         out
     }
@@ -230,12 +258,12 @@ impl Document {
 
     fn check_one(
         &self,
-        bytes: &[u8],
+        versions: &mut Versions<'_>,
         field: String,
         id: ObjectIdentifier,
         dict: &Dict<'_>,
-        is_certifier: bool,
     ) -> Signature {
+        let bytes = versions.bytes;
         let mut sig = Signature {
             field,
             signer: None,
@@ -246,6 +274,7 @@ impl Document {
             signed_len: 0,
             later: Changes::default(),
             certifies: None,
+            allows: None,
             timestamped: false,
         };
         let range: Vec<i64> = dict
@@ -259,18 +288,13 @@ impl Document {
         sig.signed_len = end;
         // Everything else about it is read from the version it signed:
         // what a later update says about the signature is not signed.
-        let signed = if end == bytes.len() {
-            None
-        } else {
-            match Document::open(Arc::new(bytes[..end].to_vec()), "") {
-                Ok(d) => Some(d),
-                Err(_) => {
-                    sig.check = Check::Broken("The version it signed can't be read.".into());
-                    return sig;
-                }
-            }
-        };
-        let at_signing = signed.as_ref().unwrap_or(self);
+        let later = end < bytes.len();
+        if later && !versions.open(end) {
+            sig.check = Check::Broken("The version it signed can't be read.".into());
+            return sig;
+        }
+        let at_signing = versions.signed.get(&end).and_then(|v| v.as_ref());
+        let at_signing = at_signing.map_or(self, |(d, _)| d);
         let Some(dict) = at_signing.pdf.xref().get::<Dict<'_>>(id) else {
             sig.check = Check::Broken("The version it signed doesn't hold it.".into());
             return sig;
@@ -299,11 +323,22 @@ impl Document {
         sig.reason = text(b"Reason");
         sig.location = text(b"Location");
         sig.signed_at = text(b"M").and_then(|m| pdf_date(&m));
-        if is_certifier {
-            sig.certifies = Some(doc_mdp(&dict).unwrap_or(2));
-        }
-        if let Some(signed) = &signed {
-            sig.later = changes(signed, self);
+        // The certification in force then, from the version signed.
+        let xref = at_signing.pdf.xref();
+        let certifier = xref
+            .get::<Dict<'_>>(xref.root_id())
+            .and_then(|c| c.get::<Dict<'_>>(b"Perms"))
+            .and_then(|p| p.get_ref(b"DocMDP"))
+            .map(|r| ObjectIdentifier::new(r.obj_number, r.gen_number));
+        if let Some(cert) = certifier {
+            sig.allows = Some(
+                xref.get::<Dict<'_>>(cert)
+                    .and_then(|d| doc_mdp(&d))
+                    .unwrap_or(2),
+            );
+            if cert == id {
+                sig.certifies = sig.allows;
+            }
         }
         let sub = dict
             .get::<Name<'_>>(b"SubFilter")
@@ -314,6 +349,9 @@ impl Document {
                 "Signatures of this kind ({sub}) can't be checked yet."
             ));
             return sig;
+        }
+        if later {
+            sig.later = versions.changes(end, self);
         }
         let Some(contents) = contents else {
             sig.check = Check::Broken("It holds no signature.".into());
@@ -781,40 +819,108 @@ fn utc_time(t: x509_cert::time::Time) -> String {
 
 // ---------- what changed after signing ----------
 
-/// What differs between the signed version and the current one.
-fn changes(signed: &Document, now: &Document) -> Changes {
-    let a = Snapshot::of(signed);
-    let b = Snapshot::of(now);
-    Changes {
-        pages: a.pages != b.pages,
-        comments: a.comments != b.comments,
-        forms: a.forms != b.forms,
-        signatures: a.signatures != b.signatures,
+/// The strictest certification any signature was made under: what the
+/// document permits now.
+pub fn certification(signatures: &[Signature]) -> Option<u8> {
+    signatures.iter().filter_map(|s| s.allows).min()
+}
+
+/// The signed versions of one file, each read and fingerprinted once
+/// however many signatures share it, and the file as it is now.
+struct Versions<'b> {
+    bytes: &'b [u8],
+    now: Option<Snapshot>,
+    /// By where the version ends; `None` if it couldn't be read.
+    signed: HashMap<usize, Option<(Document, Option<Snapshot>)>>,
+}
+
+impl Versions<'_> {
+    /// Read the version ending at `end`: false if it can't be.
+    fn open(&mut self, end: usize) -> bool {
+        let bytes = self.bytes;
+        self.signed
+            .entry(end)
+            .or_insert_with(|| {
+                Document::open(Arc::new(bytes[..end].to_vec()), "")
+                    .ok()
+                    .map(|d| (d, None))
+            })
+            .is_some()
+    }
+
+    /// What differs between the version ending at `end` and `now`.
+    fn changes(&mut self, end: usize, now: &Document) -> Changes {
+        let now = self.now.get_or_insert_with(|| Snapshot::of(now));
+        let Some(Some((doc, snap))) = self.signed.get_mut(&end) else {
+            return Changes {
+                unknown: true,
+                ..Changes::default()
+            };
+        };
+        let then = snap.get_or_insert_with(|| Snapshot::of(doc));
+        then.against(now)
     }
 }
 
 /// Fingerprints of what a document shows, by kind.
 struct Snapshot {
+    /// Each page: its drawing and everything about it but its comments.
     pages: Vec<[u8; 32]>,
+    /// The document beyond its pages: the catalog, less what is expected
+    /// to change (the form field list, metadata, validation data).
+    document: [u8; 32],
     /// Per page, its comments' fingerprints, sorted.
     comments: Vec<Vec<[u8; 32]>>,
-    /// Form fields and their widgets, sorted.
-    forms: Vec<[u8; 32]>,
-    signatures: Vec<[u8; 32]>,
+    /// Form field widgets, by object, and any written in place.
+    forms: HashMap<ObjectIdentifier, [u8; 32]>,
+    loose_forms: Vec<[u8; 32]>,
+    /// Signature widgets, the same way.
+    signatures: HashMap<ObjectIdentifier, [u8; 32]>,
+    loose_signatures: Vec<[u8; 32]>,
+    /// All of it was read: nothing was cut short.
+    complete: bool,
 }
+
+/// Catalog entries that may change without changing what the document is.
+const CATALOG_SKIP: &[&[u8]] = &[
+    b"Pages",          // fingerprinted page by page
+    b"AcroForm",       // fingerprinted less its field list
+    b"Metadata",       // rewritten by many apps on any save
+    b"DSS",            // validation data added for long-term signatures
+    b"Extensions",     // which PDF features later updates use
+    b"Version",        // the same
+    b"Outlines",       // bookmarks: navigation, not content
+    b"StructTreeRoot", // the tags for screen readers
+    b"MarkInfo",
+    b"PieceInfo",
+];
+/// Form settings that change when a field is filled or signed.
+const ACROFORM_SKIP: &[&[u8]] = &[b"Fields", b"SigFlags", b"DR"];
+/// Page entries fingerprinted on their own (comments), or that only lead
+/// back up the page tree.
+const PAGE_SKIP: &[&[u8]] = &[b"Annots", b"Parent"];
 
 impl Snapshot {
     fn of(doc: &Document) -> Snapshot {
+        let xref = doc.pdf.xref();
+        let pages = doc.pdf.pages();
+        let page_ids: HashSet<ObjectIdentifier> =
+            pages.iter().filter_map(|p| p.raw().obj_id()).collect();
+        let mut f = Fingerprint::new(xref, page_ids);
         let mut snap = Snapshot {
             pages: Vec::new(),
+            document: [0; 32],
             comments: Vec::new(),
-            forms: Vec::new(),
-            signatures: Vec::new(),
+            forms: HashMap::new(),
+            loose_forms: Vec::new(),
+            signatures: HashMap::new(),
+            loose_signatures: Vec::new(),
+            complete: true,
         };
-        for page in doc.pdf.pages().iter() {
-            let mut h = Fingerprint::new();
-            h.bytes(b"content");
-            h.bytes(page.page_stream().unwrap_or_default());
+        for page in pages.iter() {
+            let mut h = sha2::Sha256::new();
+            f.dict_without(&mut h, page.raw(), PAGE_SKIP, 0);
+            // What the page takes from the page tree above it.
             let r = page.resources();
             for d in [
                 &r.ext_g_states,
@@ -825,9 +931,9 @@ impl Snapshot {
                 &r.patterns,
                 &r.shadings,
             ] {
-                h.dict(d, 0);
+                f.dict(&mut h, d, 0);
             }
-            h.bytes(
+            h.update(
                 format!(
                     "{:?}{:?}{:?}",
                     page.media_box(),
@@ -836,30 +942,102 @@ impl Snapshot {
                 )
                 .as_bytes(),
             );
-            snap.pages.push(h.finish());
+            snap.pages.push(h.finalize().into());
             let mut comments = Vec::new();
             if let Some(annots) = page.raw().get::<Array<'_>>(b"Annots") {
-                for annot in annots.iter::<Dict<'_>>() {
-                    let mut h = Fingerprint::new();
-                    h.dict(&annot, 0);
-                    let print = h.finish();
+                for entry in annots.raw_iter() {
+                    let (id, annot) = match entry {
+                        MaybeRef::Ref(r) => {
+                            let id = ObjectIdentifier::from(r);
+                            (Some(id), xref.get::<Dict<'_>>(id))
+                        }
+                        MaybeRef::NotRef(Object::Dict(d)) => (None, Some(d)),
+                        MaybeRef::NotRef(_) => (None, None),
+                    };
+                    let Some(annot) = annot else {
+                        continue;
+                    };
+                    let print = match id {
+                        Some(id) => f.object_digest(id, 0),
+                        None => {
+                            let mut h = sha2::Sha256::new();
+                            f.dict(&mut h, &annot, 0);
+                            h.finalize().into()
+                        }
+                    };
                     let widget = annot.get::<Name<'_>>(b"Subtype").as_ref().map(Name::as_str)
                         == Some("Widget");
-                    if !widget {
+                    let (by_id, loose) = if !widget {
                         comments.push(print);
+                        continue;
                     } else if is_signature_widget(&annot) {
-                        snap.signatures.push(print);
+                        (&mut snap.signatures, &mut snap.loose_signatures)
                     } else {
-                        snap.forms.push(print);
+                        (&mut snap.forms, &mut snap.loose_forms)
+                    };
+                    match id {
+                        Some(id) => {
+                            by_id.insert(id, print);
+                        }
+                        None => loose.push(print),
                     }
                 }
             }
             comments.sort_unstable();
             snap.comments.push(comments);
         }
-        snap.forms.sort_unstable();
-        snap.signatures.sort_unstable();
+        let mut h = sha2::Sha256::new();
+        if let Some(catalog) = xref.get::<Dict<'_>>(xref.root_id()) {
+            f.dict_without(&mut h, &catalog, CATALOG_SKIP, 0);
+            if let Some(form) = catalog.get::<Dict<'_>>(b"AcroForm") {
+                h.update(b"AcroForm");
+                f.dict_without(&mut h, &form, ACROFORM_SKIP, 0);
+            }
+        }
+        snap.document = h.finalize().into();
+        snap.loose_forms.sort_unstable();
+        snap.loose_signatures.sort_unstable();
+        snap.complete = f.complete;
         snap
+    }
+
+    /// What changed from this version to `now`.
+    fn against(&self, now: &Snapshot) -> Changes {
+        let added_or_gone = |a: &HashMap<ObjectIdentifier, [u8; 32]>,
+                             b: &HashMap<ObjectIdentifier, [u8; 32]>| {
+            a.keys().any(|k| !b.contains_key(k)) || b.keys().any(|k| !a.contains_key(k))
+        };
+        let altered = |a: &HashMap<ObjectIdentifier, [u8; 32]>,
+                       b: &HashMap<ObjectIdentifier, [u8; 32]>| {
+            a.iter().any(|(k, v)| b.get(k).is_some_and(|w| w != v))
+        };
+        Changes {
+            pages: self.pages != now.pages,
+            document: self.document != now.document,
+            removed: self
+                .signatures
+                .keys()
+                .any(|k| !now.signatures.contains_key(k))
+                || self
+                    .loose_signatures
+                    .iter()
+                    .any(|p| !now.loose_signatures.contains(p)),
+            // A form field added or taken away is not filling one in.
+            comments: self.comments != now.comments
+                || added_or_gone(&self.forms, &now.forms)
+                || self.loose_forms != now.loose_forms,
+            forms: altered(&self.forms, &now.forms),
+            signatures: now
+                .signatures
+                .keys()
+                .any(|k| !self.signatures.contains_key(k))
+                || altered(&self.signatures, &now.signatures)
+                || now
+                    .loose_signatures
+                    .iter()
+                    .any(|p| !self.loose_signatures.contains(p)),
+            unknown: !self.complete || !now.complete,
+        }
     }
 }
 
@@ -877,91 +1055,145 @@ fn is_signature_widget(annot: &Dict<'_>) -> bool {
     false
 }
 
-/// A SHA-256 over objects as they resolve, keys in order, streams decoded.
-/// Back-pointers (`/Parent`, `/P`) are not followed: they lead up into the
-/// whole document.
-struct Fingerprint {
-    h: sha2::Sha256,
+/// SHA-256 over objects as they resolve: keys in order, streams decoded.
+/// Each object is read once (its digest is remembered), a reference back
+/// to one being read is marked rather than followed, and a page met from
+/// elsewhere (a link, a bookmark) stands as itself: pages are compared on
+/// their own. Running out of budget or depth marks it incomplete, so the
+/// caller can say it can't tell instead of calling it unchanged.
+struct Fingerprint<'x> {
+    xref: &'x XRef,
+    pages: HashSet<ObjectIdentifier>,
+    known: HashMap<ObjectIdentifier, [u8; 32]>,
+    reading: HashSet<ObjectIdentifier>,
     budget: usize,
+    complete: bool,
 }
 
-impl Fingerprint {
-    fn new() -> Self {
+fn id_bytes(id: ObjectIdentifier) -> [u8; 8] {
+    let (n, g) = (id.obj_number, id.gen_number as u32);
+    let mut out = [0; 8];
+    out[..4].copy_from_slice(&n.to_le_bytes());
+    out[4..].copy_from_slice(&g.to_le_bytes());
+    out
+}
+
+impl<'x> Fingerprint<'x> {
+    fn new(xref: &'x XRef, pages: HashSet<ObjectIdentifier>) -> Self {
         Fingerprint {
-            h: sha2::Sha256::new(),
+            xref,
+            pages,
+            known: HashMap::new(),
+            reading: HashSet::new(),
             budget: HASH_BUDGET,
+            complete: true,
         }
-    }
-
-    fn finish(self) -> [u8; 32] {
-        self.h.finalize().into()
-    }
-
-    fn bytes(&mut self, b: &[u8]) {
-        self.h.update((b.len() as u64).to_le_bytes());
-        self.h.update(b);
     }
 
     fn spend(&mut self, depth: u32) -> bool {
         if self.budget == 0 || depth > HASH_DEPTH {
-            self.h.update(b"#");
+            self.complete = false;
             return false;
         }
         self.budget -= 1;
         true
     }
 
-    fn dict(&mut self, d: &Dict<'_>, depth: u32) {
+    fn bytes(h: &mut sha2::Sha256, b: &[u8]) {
+        h.update((b.len() as u64).to_le_bytes());
+        h.update(b);
+    }
+
+    /// The digest of object `id`.
+    fn object_digest(&mut self, id: ObjectIdentifier, depth: u32) -> [u8; 32] {
+        if let Some(d) = self.known.get(&id) {
+            return *d;
+        }
+        let mut h = sha2::Sha256::new();
+        if self.pages.contains(&id) {
+            h.update(b"page");
+            h.update(id_bytes(id));
+        } else if !self.reading.insert(id) {
+            h.update(b"back to");
+            h.update(id_bytes(id));
+            return h.finalize().into();
+        } else {
+            match self.xref.get::<Object<'_>>(id) {
+                Some(o) => self.object(&mut h, o, depth),
+                None => h.update(b"missing"),
+            }
+            self.reading.remove(&id);
+        }
+        let d: [u8; 32] = h.finalize().into();
+        self.known.insert(id, d);
+        d
+    }
+
+    fn entry(&mut self, h: &mut sha2::Sha256, v: MaybeRef<Object<'_>>, depth: u32) {
+        match v {
+            MaybeRef::Ref(r) => {
+                let d = self.object_digest(ObjectIdentifier::from(r), depth + 1);
+                h.update(b"R");
+                h.update(d);
+            }
+            MaybeRef::NotRef(o) => self.object(h, o, depth + 1),
+        }
+    }
+
+    fn dict(&mut self, h: &mut sha2::Sha256, d: &Dict<'_>, depth: u32) {
+        self.dict_without(h, d, &[], depth)
+    }
+
+    fn dict_without(&mut self, h: &mut sha2::Sha256, d: &Dict<'_>, skip: &[&[u8]], depth: u32) {
         if !self.spend(depth) {
             return;
         }
-        let mut keys: Vec<Vec<u8>> = d.keys().map(|k| k.as_ref().to_vec()).collect();
-        keys.sort_unstable();
-        self.h.update(b"<<");
-        for k in keys {
-            if k == b"Parent" || k == b"P" {
-                continue;
-            }
-            self.bytes(&k);
-            if let Some(v) = d.get::<Object<'_>>(&k) {
-                self.object(v, depth + 1);
-            }
+        let mut entries: Vec<(Vec<u8>, MaybeRef<Object<'_>>)> = d
+            .entries()
+            .filter(|(k, _)| !skip.contains(&k.as_ref()))
+            .map(|(k, v)| (k.as_ref().to_vec(), v))
+            .collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        h.update(b"<<");
+        for (k, v) in entries {
+            Self::bytes(h, &k);
+            self.entry(h, v, depth);
         }
-        self.h.update(b">>");
+        h.update(b">>");
     }
 
-    fn object(&mut self, o: Object<'_>, depth: u32) {
+    fn object(&mut self, h: &mut sha2::Sha256, o: Object<'_>, depth: u32) {
         match o {
-            Object::Null(_) => self.h.update(b"n"),
-            Object::Boolean(b) => self.h.update(if b { b"t" } else { b"f" }),
+            Object::Null(_) => h.update(b"n"),
+            Object::Boolean(b) => h.update(if b { b"t" } else { b"f" }),
             Object::Number(n) => {
-                self.h.update(b"#");
-                self.h.update(n.as_f64().to_bits().to_le_bytes());
+                h.update(b"#");
+                h.update(n.as_f64().to_bits().to_le_bytes());
             }
             Object::String(s) => {
-                self.h.update(b"(");
-                self.bytes(s.as_bytes());
+                h.update(b"(");
+                Self::bytes(h, s.as_bytes());
             }
             Object::Name(n) => {
-                self.h.update(b"/");
-                self.bytes(n.as_ref());
+                h.update(b"/");
+                Self::bytes(h, n.as_ref());
             }
-            Object::Dict(d) => self.dict(&d, depth),
+            Object::Dict(d) => self.dict(h, &d, depth),
             Object::Array(a) => {
                 if !self.spend(depth) {
                     return;
                 }
-                self.h.update(b"[");
-                for item in a.iter::<Object<'_>>() {
-                    self.object(item, depth + 1);
+                h.update(b"[");
+                for item in a.raw_iter() {
+                    self.entry(h, item, depth);
                 }
-                self.h.update(b"]");
+                h.update(b"]");
             }
             Object::Stream(s) => {
-                self.dict(s.dict(), depth);
+                self.dict(h, s.dict(), depth);
                 match s.decoded() {
-                    Ok(data) => self.bytes(&data),
-                    Err(_) => self.bytes(&s.raw_data()),
+                    Ok(data) => Self::bytes(h, &data),
+                    Err(_) => Self::bytes(h, &s.raw_data()),
                 }
             }
         }
@@ -982,7 +1214,9 @@ mod tests {
 
     fn signatures(bytes: &Arc<Vec<u8>>) -> (Vec<Signature>, Option<u8>) {
         let doc = Document::open(bytes.clone(), "").unwrap();
-        (doc.signatures(bytes), doc.certification())
+        let sigs = doc.signatures(bytes);
+        let certified = certification(&sigs);
+        (sigs, certified)
     }
 
     fn nobody(_: &str) -> bool {
@@ -1014,7 +1248,7 @@ mod tests {
             assert!(!s.later.any());
             assert_eq!(certified, None);
             assert_eq!(
-                s.status(certified, nobody),
+                s.status(nobody),
                 Status::Good {
                     trusted: false,
                     changed: false
@@ -1022,7 +1256,7 @@ mod tests {
             );
             let fp = signer.fingerprint.clone();
             assert_eq!(
-                s.status(certified, |f| f == fp),
+                s.status(|f| f == fp),
                 Status::Good {
                     trusted: true,
                     changed: false
@@ -1043,7 +1277,7 @@ mod tests {
             sigs[0].check,
             Check::Broken("The document was changed after it was signed.".into())
         );
-        assert!(matches!(sigs[0].status(None, nobody), Status::Bad(_)));
+        assert!(matches!(sigs[0].status(nobody), Status::Bad(_)));
         // Still says who it claims to be from.
         assert_eq!(sigs[0].who(), "Test Signer");
     }
@@ -1058,7 +1292,7 @@ mod tests {
         ] {
             let original = fixture(file);
             let added = Arc::new(save(&original, std::slice::from_ref(&tick)).unwrap());
-            let (sigs, certified) = signatures(&added);
+            let (sigs, _) = signatures(&added);
             let s = &sigs[0];
             assert_eq!(s.check, Check::Valid, "{file}: still a valid signature");
             assert_eq!(s.signed_len, original.len(), "{file}");
@@ -1070,7 +1304,7 @@ mod tests {
                 },
                 "{file}"
             );
-            match s.status(certified, nobody) {
+            match s.status(nobody) {
                 Status::Good { changed, .. } => assert!(allowed && changed, "{file}"),
                 Status::Bad(why) => assert!(!allowed, "{file}: {why}"),
                 other => panic!("{file}: {other:?}"),
@@ -1091,10 +1325,10 @@ mod tests {
         let original = fixture("signed-rsa.pdf");
         let tick = Item::new(0, Kind::Tick, (100., 100.), 20.);
         let flat = Arc::new(flatten(&original, &[tick]).unwrap());
-        let (sigs, certified) = signatures(&flat);
+        let (sigs, _) = signatures(&flat);
         assert!(sigs[0].later.pages);
         assert_eq!(
-            sigs[0].status(certified, nobody),
+            sigs[0].status(nobody),
             Status::Bad("The pages were changed after it was signed.".into())
         );
     }
@@ -1172,12 +1406,161 @@ mod tests {
         assert_eq!(pdf_date("nonsense"), None);
     }
 
+    /// `original` with its catalog replaced by `catalog` in an update.
+    fn with_catalog(original: &[u8], catalog: &str) -> Arc<Vec<u8>> {
+        let tail = crate::pdf::write::read_tail(original).unwrap();
+        let (num, generation) = crate::pdf::write::parse_ref(&tail.root).unwrap();
+        let obj = crate::pdf::write::Obj {
+            num,
+            generation,
+            body: catalog.as_bytes().to_vec(),
+        };
+        let size = tail.size;
+        Arc::new(crate::pdf::write::append(original, &tail, vec![obj], size))
+    }
+
+    #[test]
+    fn a_later_update_cant_loosen_the_certification() {
+        let original = fixture("certified-p1.pdf");
+        // The lock taken off: no /Perms in the catalog any more.
+        let unlocked = with_catalog(
+            &original,
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /SigFlags 3 >> >>",
+        );
+        let doc = Document::open(unlocked.clone(), "").unwrap();
+        let sigs = doc.signatures(&unlocked);
+        assert_eq!(sigs[0].check, Check::Valid);
+        assert_eq!(sigs[0].allows, Some(1), "as signed");
+        assert_eq!(certification(&sigs), Some(1));
+        assert!(sigs[0].later.document);
+        assert!(matches!(sigs[0].status(nobody), Status::Bad(_)));
+        // And comments added on top are judged by the signed lock too.
+        let tick = Item::new(0, Kind::Tick, (100., 100.), 20.);
+        let added = Arc::new(save(&unlocked, &[tick]).unwrap());
+        let (sigs, certified) = signatures(&added);
+        assert_eq!(certified, Some(1));
+        assert!(matches!(sigs[0].status(nobody), Status::Bad(_)));
+    }
+
+    #[test]
+    fn changing_what_the_document_holds_beyond_its_pages_is_caught() {
+        let original = fixture("signed-rsa.pdf");
+        // Something that runs on opening, say.
+        let scripted = with_catalog(
+            &original,
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /SigFlags 3 >> \
+             /OpenAction << /S /JavaScript /JS (app.alert\\(1\\)) >> >>",
+        );
+        let (sigs, _) = signatures(&scripted);
+        assert_eq!(sigs[0].check, Check::Valid);
+        assert!(sigs[0].later.document, "{:?}", sigs[0].later);
+        assert!(!sigs[0].later.pages);
+        assert_eq!(
+            sigs[0].status(nobody),
+            Status::Bad(
+                "The document's settings, attachments or scripts were changed after it was \
+                 signed."
+                    .into()
+            )
+        );
+    }
+
+    fn snap(forms: &[(u32, u8)], sigs: &[(u32, u8)]) -> Snapshot {
+        let map = |v: &[(u32, u8)]| {
+            v.iter()
+                .map(|&(n, p)| (ObjectIdentifier::new(n, 0), [p; 32]))
+                .collect()
+        };
+        Snapshot {
+            pages: vec![[0; 32]],
+            document: [0; 32],
+            comments: vec![Vec::new()],
+            forms: map(forms),
+            loose_forms: Vec::new(),
+            signatures: map(sigs),
+            loose_signatures: Vec::new(),
+            complete: true,
+        }
+    }
+
+    #[test]
+    fn widgets_are_told_apart_by_which_object_they_are() {
+        let then = snap(&[(10, 1)], &[(20, 1)]);
+        let only = |c: Changes| c;
+        // A field filled in.
+        assert_eq!(
+            only(then.against(&snap(&[(10, 2)], &[(20, 1)]))),
+            Changes {
+                forms: true,
+                ..Changes::default()
+            }
+        );
+        // A new field is not form filling: it counts with comments.
+        assert_eq!(
+            then.against(&snap(&[(10, 1), (11, 1)], &[(20, 1)])),
+            Changes {
+                comments: true,
+                ..Changes::default()
+            }
+        );
+        // Signed again, in a new field.
+        assert_eq!(
+            then.against(&snap(&[(10, 1)], &[(20, 1), (21, 1)])),
+            Changes {
+                signatures: true,
+                ..Changes::default()
+            }
+        );
+        // A signature that was there has gone.
+        let gone = then.against(&snap(&[(10, 1)], &[]));
+        assert!(gone.removed);
+        let s = Signature {
+            field: String::new(),
+            signer: None,
+            signed_at: None,
+            reason: None,
+            location: None,
+            check: Check::Valid,
+            signed_len: 0,
+            later: gone,
+            certifies: None,
+            allows: None,
+            timestamped: false,
+        };
+        assert_eq!(
+            s.status(nobody),
+            Status::Bad("A signature was removed after it was signed.".into())
+        );
+        // Cut short: can't tell, so it doesn't say unchanged.
+        let mut big = snap(&[(10, 1)], &[(20, 1)]);
+        big.complete = false;
+        let s = Signature {
+            later: then.against(&big),
+            ..s
+        };
+        assert!(matches!(s.status(nobody), Status::Unknown(_)));
+    }
+
+    #[test]
+    fn a_fingerprint_that_runs_out_says_so() {
+        let bytes = fixture("signed-rsa.pdf");
+        let doc = Document::open(bytes, "").unwrap();
+        let mut f = Fingerprint::new(doc.pdf.xref(), HashSet::new());
+        f.budget = 2;
+        let xref = doc.pdf.xref();
+        let catalog = xref.get::<Dict<'_>>(xref.root_id()).unwrap();
+        let mut h = sha2::Sha256::new();
+        f.dict(&mut h, &catalog, 0);
+        assert!(!f.complete);
+        // With room, the whole document is read.
+        assert!(Snapshot::of(&doc).complete);
+    }
+
     #[test]
     fn an_unsigned_document_has_no_signatures() {
         let pdf = Arc::new(crate::pdf::write::one_page(10., 10., "<< >>", b""));
         let doc = Document::open(pdf.clone(), "").unwrap();
         assert!(!doc.is_signed());
         assert!(doc.signatures(&pdf).is_empty());
-        assert_eq!(doc.certification(), None);
     }
 }

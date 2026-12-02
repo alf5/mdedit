@@ -574,7 +574,7 @@ impl Document {
     ) -> Result<Editable, super::OpenError> {
         let doc = Document::open(bytes.clone(), password)?;
         let signatures = doc.signatures(&bytes);
-        let certified = doc.certification();
+        let certified = super::signature::certification(&signatures);
         let saveable = check(&bytes);
         let items = if saveable.is_ok() {
             doc.items()

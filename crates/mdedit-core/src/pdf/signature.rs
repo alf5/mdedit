@@ -889,11 +889,13 @@ const CATALOG_SKIP: &[&[u8]] = &[
     b"DSS",            // validation data added for long-term signatures
     b"Extensions",     // which PDF features later updates use
     b"Version",        // the same
-    b"Outlines",       // bookmarks: navigation, not content
-    b"StructTreeRoot", // the tags for screen readers
-    b"MarkInfo",
-    b"PieceInfo",
+    b"Outlines",       // walked on their own: they can be long chains
+    b"StructTreeRoot", // tags for screen readers, rewritten by signing; no actions
+    b"MarkInfo",       // flags
+    b"PieceInfo",      // apps' private data
 ];
+/// An outline item's links to its neighbours, followed by the walk.
+const OUTLINE_LINKS: &[&[u8]] = &[b"Parent", b"Prev", b"Next", b"First", b"Last"];
 /// Form settings that change when a field is filled or signed.
 const ACROFORM_SKIP: &[&[u8]] = &[b"Fields", b"SigFlags", b"DR"];
 /// Page entries fingerprinted on their own (comments), or that only lead
@@ -989,6 +991,10 @@ impl Snapshot {
         let mut h = sha2::Sha256::new();
         if let Some(catalog) = xref.get::<Dict<'_>>(xref.root_id()) {
             f.dict_without(&mut h, &catalog, CATALOG_SKIP, 0);
+            if let Some(outlines) = catalog.get::<Dict<'_>>(b"Outlines") {
+                h.update(b"Outlines");
+                f.outlines(&mut h, &outlines);
+            }
             if let Some(form) = catalog.get::<Dict<'_>>(b"AcroForm") {
                 h.update(b"AcroForm");
                 f.dict_without(&mut h, &form, ACROFORM_SKIP, 0);
@@ -1137,6 +1143,36 @@ impl<'x> Fingerprint<'x> {
                 h.update(d);
             }
             MaybeRef::NotRef(o) => self.object(h, o, depth + 1),
+        }
+    }
+
+    /// The bookmarks: each one's title, destination and action, in order
+    /// and at its depth. Walked in a loop, as the items are chained.
+    fn outlines(&mut self, h: &mut sha2::Sha256, root: &Dict<'_>) {
+        self.dict_without(h, root, OUTLINE_LINKS, 0);
+        let mut seen = HashSet::new();
+        let mut todo: Vec<(Dict<'_>, u64)> = root
+            .get::<Dict<'_>>(b"First")
+            .map(|d| (d, 1))
+            .into_iter()
+            .collect();
+        while let Some((item, depth)) = todo.pop() {
+            if item.obj_id().is_some_and(|id| !seen.insert(id)) {
+                h.update(b"again");
+                continue;
+            }
+            if !self.spend(0) {
+                return;
+            }
+            h.update(b"item");
+            h.update(depth.to_le_bytes());
+            self.dict_without(h, &item, OUTLINE_LINKS, 0);
+            if let Some(next) = item.get::<Dict<'_>>(b"Next") {
+                todo.push((next, depth));
+            }
+            if let Some(first) = item.get::<Dict<'_>>(b"First") {
+                todo.push((first, depth + 1));
+            }
         }
     }
 
@@ -1463,6 +1499,69 @@ mod tests {
                     .into()
             )
         );
+    }
+
+    #[test]
+    fn a_bookmark_added_after_signing_is_caught() {
+        let original = fixture("signed-rsa.pdf");
+        let catalog = "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /SigFlags 3 >>";
+        let marked = with_catalog(
+            &original,
+            &format!(
+                "{catalog} /Outlines << /First << /Title (Open me) \
+                 /A << /S /JavaScript /JS (app.alert\\(1\\)) >> >> >> >>"
+            ),
+        );
+        let (sigs, _) = signatures(&marked);
+        assert_eq!(sigs[0].check, Check::Valid);
+        assert!(sigs[0].later.document, "{:?}", sigs[0].later);
+    }
+
+    #[test]
+    fn a_long_chain_of_bookmarks_is_still_compared() {
+        // 2,000 bookmarks in a row: far deeper than any nesting limit if
+        // followed by recursion.
+        let original = fixture("signed-rsa.pdf");
+        let tail = crate::pdf::write::read_tail(&original).unwrap();
+        let first = tail.size;
+        let n = 2_000;
+        let (root_num, root_gen) = crate::pdf::write::parse_ref(&tail.root).unwrap();
+        let mut objects = vec![crate::pdf::write::Obj {
+            num: root_num,
+            generation: root_gen,
+            body: format!(
+                "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /SigFlags 3 >> \
+                 /Outlines << /First {first} 0 R /Last {} 0 R /Count {n} >> >>",
+                first + n - 1
+            )
+            .into_bytes(),
+        }];
+        for i in 0..n {
+            let next = if i + 1 < n {
+                format!("/Next {} 0 R", first + i + 1)
+            } else {
+                String::new()
+            };
+            objects.push(crate::pdf::write::Obj {
+                num: first + i,
+                generation: 0,
+                body: format!("<< /Title (Item {i}) /Dest [3 0 R /Fit] {next} >>").into_bytes(),
+            });
+        }
+        let long = Arc::new(crate::pdf::write::append(
+            &original,
+            &tail,
+            objects,
+            first + n,
+        ));
+        let (sigs, _) = signatures(&long);
+        assert!(!sigs[0].later.unknown, "compared, not given up on");
+        assert!(sigs[0].later.document);
+        // And the same file signed as it is compares as unchanged.
+        let doc = Document::open(long.clone(), "").unwrap();
+        let a = Snapshot::of(&doc);
+        assert!(a.complete);
+        assert_eq!(a.against(&Snapshot::of(&doc)), Changes::default());
     }
 
     fn snap(forms: &[(u32, u8)], sigs: &[(u32, u8)]) -> Snapshot {

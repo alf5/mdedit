@@ -32,6 +32,7 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
 mod annot;
+mod ltv;
 mod revocation;
 mod sign;
 mod signature;
@@ -45,15 +46,16 @@ mod write;
 pub use annot::{
     Editable, Item, Kind, MAX_SIZE, MIN_SIZE, SaveError, check, flatten, save, text_width,
 };
+pub use ltv::{LongTerm, add_long_term, store_validation};
 pub use revocation::{
     Evidence, Fetch, OnlineCheck, Request, Revocation, Whose, check_certificates_online,
 };
 pub use sign::{
     DigitalId, IdError, KeyKind, Look, SignError, SignSpec, SignTime, Stamp, sign, sign_preview,
-    sign_with,
+    sign_with, timestamp_document,
 };
 pub use signature::{
-    Changes, Check, Signature, Signer, Status, certification, describe_certificate,
+    Changes, Check, Signature, SignatureKind, Signer, Status, certification, describe_certificate,
 };
 pub use timestamp::{REQUEST_TYPE, Timestamp, request as timestamp_request, token_from_reply};
 pub use trust::{CertPath, Trust, certificate_is_issuer, read_certificate};

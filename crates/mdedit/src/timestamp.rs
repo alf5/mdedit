@@ -151,6 +151,63 @@ pub(crate) mod tests {
         );
     }
 
+    /// Long-term validation for real, from DigiCert and the issuers it
+    /// names: `cargo test -p mdedit real_long_term -- --ignored --nocapture`.
+    /// With `MDEDIT_SIGNED_OUT=dir`, the file is written there as
+    /// `long-term.pdf` for other readers to check.
+    #[test]
+    #[ignore]
+    fn a_real_long_term_validation() {
+        use mdedit_core::pdf::{
+            Check, Document, Evidence, KeyKind, Look, Revocation, SignSpec, SignTime,
+            SignatureKind, add_long_term, sign_with,
+        };
+        use std::sync::Arc;
+        let id = mdedit_core::pdf::DigitalId::create("Long Term", None, KeyKind::Rsa).unwrap();
+        let spec = SignSpec {
+            page: 0,
+            rect: [100., 100., 320., 166.],
+            look: Look::Name,
+            reason: Some("Checkable for years".into()),
+            location: None,
+            lock: false,
+        };
+        let stamp = |v: &[u8]| fetch("http://timestamp.digicert.com", v);
+        let original = Arc::new(crate::pdf_view::tests::sample_pdf());
+        let signed =
+            Arc::new(sign_with(&original, &id, &spec, &SignTime::now(), Some(&stamp)).unwrap());
+        let now = jiff::Timestamp::now().as_second();
+        let lt = add_long_term(
+            &signed,
+            &Evidence::default(),
+            &crate::net::fetch,
+            Some(&stamp),
+            now,
+            false,
+        )
+        .unwrap();
+        println!("problems: {:?}", lt.problems);
+        assert!(lt.stored && lt.stamped);
+        let bytes = Arc::new(lt.bytes.clone());
+        let doc = Document::open(bytes.clone(), "").unwrap();
+        let stored = doc.stored_evidence();
+        println!(
+            "stored: {} OCSP, {} lists, {} certificates",
+            stored.ocsps().count(),
+            stored.crls().count(),
+            stored.certificates().count()
+        );
+        let sigs = doc.signatures(&bytes);
+        assert_eq!(sigs.len(), 2);
+        assert!(sigs.iter().all(|s| s.check == Check::Valid));
+        assert_eq!(sigs[1].kind, SignatureKind::Timestamp);
+        assert!(!sigs[0].later.any());
+        assert!(matches!(sigs[0].revocation, Revocation::NotChecked));
+        if let Some(dir) = std::env::var_os("MDEDIT_SIGNED_OUT") {
+            std::fs::write(std::path::Path::new(&dir).join("long-term.pdf"), &lt.bytes).unwrap();
+        }
+    }
+
     /// Asks DigiCert for real: `cargo test -p mdedit real_service -- --ignored`.
     /// With `MDEDIT_SIGNED_OUT=dir`, the signed file is written there for
     /// other readers to check.

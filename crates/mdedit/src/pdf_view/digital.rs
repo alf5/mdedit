@@ -17,7 +17,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mdedit_core::digital_ids::StoredId;
-use mdedit_core::pdf::{DigitalId, Look, SignError, SignSpec, SignTime};
+use mdedit_core::pdf::{DigitalId, Evidence, Look, SignError, SignSpec, SignTime};
 
 use super::annotate::Tool;
 use super::{Layout, PdfEvent, PdfView, to_render_image};
@@ -276,6 +276,7 @@ impl PdfView {
             None => "Signing…".to_string(),
         };
         let original = Arc::new(unsigned.clone());
+        let fetch = self.signed.fetch.clone();
         let work = cx.background_spawn(async move {
             let stamp = |value: &[u8]| match &server {
                 Some(url) => crate::timestamp::fetch(url, value),
@@ -283,7 +284,22 @@ impl PdfView {
             };
             let stamp: Option<mdedit_core::pdf::Stamp<'_>> =
                 server.is_some().then_some(&stamp as _);
-            mdedit_core::pdf::sign_with(&original, &id, &spec, &SignTime::now(), stamp)
+            let signed =
+                mdedit_core::pdf::sign_with(&original, &id, &spec, &SignTime::now(), stamp)?;
+            if server.is_none() {
+                return Ok(signed);
+            }
+            // With trusted time, what's needed to check it for years too,
+            // as far as it can be had: signed is signed either way.
+            let lasting = mdedit_core::pdf::add_long_term(
+                &Arc::new(signed.clone()),
+                &Evidence::default(),
+                &|r| fetch(r),
+                None,
+                super::signed::unix_now(),
+                true,
+            );
+            Ok(lasting.map_or(signed, |l| l.bytes))
         });
         let task = cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -295,8 +311,7 @@ impl PdfView {
                 match result {
                     Ok(signed) => {
                         this.digital.dialog = None;
-                        this.digital.ready = Some(Ready { unsigned, signed });
-                        cx.emit(PdfEvent::Sign { save_as });
+                        this.save_signed(unsigned, signed, save_as, cx);
                     }
                     Err(SignError::Timestamp(e)) => {
                         d.error = Some(format!(
@@ -314,6 +329,19 @@ impl PdfView {
             d.busy = Some((doing, task));
         }
         cx.notify();
+    }
+
+    /// Have the tab save `signed`, made from `unsigned` (what it would
+    /// save now): in place, or as a new file.
+    pub(super) fn save_signed(
+        &mut self,
+        unsigned: Vec<u8>,
+        signed: Vec<u8>,
+        save_as: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.digital.ready = Some(Ready { unsigned, signed });
+        cx.emit(PdfEvent::Sign { save_as });
     }
 
     /// The save that was to sign didn't happen (cancelled, or the file
@@ -789,8 +817,9 @@ impl PdfView {
         );
         if server.is_some() && d.timestamp {
             card = card.child(div().text_xs().text_color(muted).pl(px(104.)).child(
-                "Shows when it was signed, so the signature stays good after the Digital ID \
-                 expires. Only a fingerprint of the signature is sent.",
+                "Shows when it was signed, and stores what's needed to check it for years, so \
+                 the signature stays good after the Digital ID expires. Only a fingerprint of \
+                 the signature is sent.",
             ));
         }
         let busy = d.busy.as_ref().map(|(doing, _)| doing.clone());

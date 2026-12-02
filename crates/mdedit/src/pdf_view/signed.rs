@@ -11,7 +11,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mdedit_core::pdf::{Check, Evidence, Request, Revocation, Signature, Status};
+use mdedit_core::pdf::{
+    Check, Evidence, LongTerm, Request, Revocation, SignError, Signature, SignatureKind, Status,
+};
 
 use super::annotate::Tool;
 use super::{PdfEvent, PdfView};
@@ -35,6 +37,17 @@ pub(super) struct Signed {
     pub gathered: HashMap<usize, Evidence>,
     /// How to fetch from the network (a stand-in in tests).
     pub fetch: Fetcher,
+    /// Asking before adding long-term validation, or adding it.
+    pub long_term: Option<LongTermAsk>,
+    /// What the last adding of long-term validation did, in words.
+    pub long_term_note: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct LongTermAsk {
+    /// Adding it just now (dropped to cancel).
+    busy: Option<Task<()>>,
+    error: Option<String>,
 }
 
 /// A way to fetch from the network, shared with background work.
@@ -51,6 +64,8 @@ impl Signed {
             checking: HashMap::new(),
             gathered: HashMap::new(),
             fetch: Arc::new(crate::net::fetch),
+            long_term: None,
+            long_term_note: None,
         }
     }
 
@@ -61,19 +76,41 @@ impl Signed {
         self.asking = None;
         self.checking.clear();
         self.gathered.clear();
+        self.long_term = None;
     }
 }
 
-fn unix_now() -> i64 {
+pub(super) fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Can signature `s` be asked about online: checked, with a Digital ID an
-/// issuer made?
+/// Can signature `s` be asked about online: a person's, checked, with a
+/// Digital ID an issuer made?
 fn askable(s: &Signature) -> bool {
-    s.check == Check::Valid && s.signer.as_ref().is_some_and(|sg| !sg.self_made)
+    s.kind == SignatureKind::Person
+        && s.check == Check::Valid
+        && s.signer.as_ref().is_some_and(|sg| !sg.self_made)
+}
+
+/// What adding long-term validation did, in words.
+fn long_term_words(l: &LongTerm) -> String {
+    let mut done = Vec::new();
+    if l.stored {
+        done.push("the answers needed to check the signatures later were stored");
+    }
+    if l.stamped {
+        done.push("a document timestamp was added");
+    }
+    let mut out = format!("Long-term validation: {}.", done.join(", and "));
+    if !l.problems.is_empty() {
+        out.push_str(&format!(
+            " Not everything could be had. {}",
+            l.problems.join(" ")
+        ));
+    }
+    out
 }
 
 /// Is it one of the person's own?
@@ -81,10 +118,10 @@ fn own(cx: &App, fingerprint: &str) -> bool {
     AppState::ids(cx).is_some_and(|s| s.list().iter().any(|i| i.fingerprint() == fingerprint))
 }
 
-/// "A", "A and B", "A, B and 2 others".
+/// The people who signed: "A", "A and B", "A, B and 2 others".
 fn names(list: &[Signature]) -> String {
     let mut who: Vec<&str> = Vec::new();
-    for s in list {
+    for s in list.iter().filter(|s| s.kind == SignatureKind::Person) {
         if !who.contains(&s.who()) {
             who.push(s.who());
         }
@@ -231,6 +268,199 @@ impl PdfView {
         }
     }
 
+    /// Can long-term validation be added: something checks out, and the
+    /// document can be saved?
+    pub fn can_add_long_term(&self) -> bool {
+        self.signed.viewing.is_none()
+            && self.ann.saveable.is_ok()
+            && self.signed.list.iter().any(|s| s.check == Check::Valid)
+    }
+
+    pub fn long_term_note(&self) -> Option<&str> {
+        self.signed.long_term_note.as_deref()
+    }
+
+    /// Ask before adding long-term validation.
+    pub fn ask_long_term(&mut self, cx: &mut Context<Self>) {
+        if self.can_add_long_term() && self.signed.long_term.is_none() {
+            self.signed.long_term = Some(LongTermAsk::default());
+            cx.notify();
+        }
+    }
+
+    /// Is long-term validation being added just now?
+    #[cfg(test)]
+    pub fn adding_long_term(&self) -> bool {
+        self.signed
+            .long_term
+            .as_ref()
+            .is_some_and(|a| a.busy.is_some())
+    }
+
+    #[cfg(test)]
+    pub fn long_term_error(&self) -> Option<String> {
+        self.signed.long_term.as_ref().and_then(|a| a.error.clone())
+    }
+
+    /// Add long-term validation in the background (asking issuers and the
+    /// timestamp service online), then have the tab save it.
+    pub fn add_long_term(&mut self, save_as: bool, cx: &mut Context<Self>) {
+        if self
+            .signed
+            .long_term
+            .as_ref()
+            .is_none_or(|a| a.busy.is_some())
+        {
+            return;
+        }
+        let unsigned = match self.unsigned_bytes(cx) {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(a) = &mut self.signed.long_term {
+                    a.error = Some(e);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let mut known = Evidence::default();
+        for e in self.signed.gathered.values() {
+            known.extend(e);
+        }
+        let server = AppState::prefs(cx).timestamp_server.clone();
+        let fetch = self.signed.fetch.clone();
+        let original = Arc::new(unsigned.clone());
+        let work = cx.background_spawn(async move {
+            let stamp = |data: &[u8]| match &server {
+                Some(url) => crate::timestamp::fetch(url, data),
+                None => Err(String::new()),
+            };
+            let stamp: Option<mdedit_core::pdf::Stamp<'_>> =
+                server.is_some().then_some(&stamp as _);
+            mdedit_core::pdf::add_long_term(
+                &original,
+                &known,
+                &|r| fetch(r),
+                stamp,
+                unix_now(),
+                false,
+            )
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = work.await;
+            this.update(cx, |this, cx| {
+                if this.signed.long_term.is_none() {
+                    return;
+                }
+                let error = match result {
+                    Ok(l) if l.stored || l.stamped => {
+                        this.signed.long_term = None;
+                        this.signed.long_term_note = Some(long_term_words(&l));
+                        this.save_signed(unsigned, l.bytes, save_as, cx);
+                        None
+                    }
+                    Ok(l) => Some(format!(
+                        "There was nothing to store. {}",
+                        l.problems.join(" ")
+                    )),
+                    Err(SignError::Timestamp(e)) => Some(format!("{e} Try again later.")),
+                    Err(e) => Some(e.to_string()),
+                };
+                if let Some(a) = &mut this.signed.long_term {
+                    a.busy = None;
+                    a.error = error;
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        if let Some(a) = &mut self.signed.long_term {
+            a.error = None;
+            a.busy = Some(task);
+        }
+        cx.notify();
+    }
+
+    /// The question before adding long-term validation.
+    pub(super) fn render_long_term(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ask = self.signed.long_term.as_ref()?;
+        let busy = ask.busy.is_some();
+        let server = AppState::prefs(cx).timestamp_server.clone();
+        let body = match &server {
+            Some(url) => format!(
+                "So these signatures can still be checked after their Digital IDs expire and \
+                 their issuers stop answering, mdedit asks the issuers now whether the IDs were \
+                 revoked, stores their answers in the document, and adds a timestamp from {} \
+                 over it all. Then the document is saved.",
+                crate::timestamp::host(url)
+            ),
+            None => "So these signatures can still be checked after their Digital IDs expire \
+                     and their issuers stop answering, mdedit asks the issuers now whether the \
+                     IDs were revoked and stores their answers in the document. Then the \
+                     document is saved. Choose a timestamp service in Settings to add a \
+                     timestamp over it all too."
+                .to_string(),
+        };
+        let note = match &ask.error {
+            Some(e) => format!("It couldn't be added. {e}"),
+            None => "The issuers and the timestamp service learn that someone is checking these \
+                     signatures."
+                .to_string(),
+        };
+        let mut buttons = vec![
+            Button::new("pdf-long-term-cancel")
+                .small()
+                .ghost()
+                .label("Cancel")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.signed.long_term = None;
+                    cx.notify();
+                }))
+                .into_any_element(),
+        ];
+        if server.is_none() {
+            buttons.push(
+                Button::new("pdf-long-term-settings")
+                    .small()
+                    .ghost()
+                    .label("Settings…")
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.signed.long_term = None;
+                        cx.emit(PdfEvent::ManageIds);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        buttons.push(
+            Button::new("pdf-long-term-save-as")
+                .small()
+                .outline()
+                .label("Add & Save As…")
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, _, cx| this.add_long_term(true, cx)))
+                .into_any_element(),
+        );
+        buttons.push(
+            Button::new("pdf-long-term-save")
+                .small()
+                .primary()
+                .label(if busy { "Adding…" } else { "Add & Save" })
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, _, cx| this.add_long_term(false, cx)))
+                .into_any_element(),
+        );
+        Some(dialog(
+            "pdf-long-term",
+            "Add long-term validation?",
+            &body,
+            Some(&note),
+            buttons,
+            cx,
+        ))
+    }
+
     /// Show the document as signature `i` signed it.
     pub fn view_signed(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(len) = self.signed.list.get(i).map(|s| s.signed_len) else {
@@ -299,7 +529,7 @@ impl PdfView {
 
     /// Escape, as far as signatures go: true if it did something.
     pub(super) fn cancel_signed(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.signed.asking.take().is_some() {
+        if self.signed.long_term.take().is_some() || self.signed.asking.take().is_some() {
             cx.notify();
             true
         } else if self.signed.viewing.is_some() {
@@ -338,19 +568,21 @@ impl PdfView {
                 .as_deref()
                 .map(|t| format!(" on {t}"))
                 .unwrap_or_default();
+            let showing = if s.kind == SignatureKind::Timestamp {
+                format!("Showing the document as {} timestamped it{when}.", s.who())
+            } else {
+                format!("Showing the document as {} signed it{when}.", s.who())
+            };
             return Some(
-                bar.child(div().flex_1().child(format!(
-                    "Showing the document as {} signed it{when}.",
-                    s.who()
-                )))
-                .child(
-                    Button::new("pdf-view-current")
-                        .xsmall()
-                        .primary()
-                        .label("Back to Current Version")
-                        .on_click(cx.listener(|this, _, _, cx| this.view_current(cx))),
-                )
-                .into_any_element(),
+                bar.child(div().flex_1().child(showing))
+                    .child(
+                        Button::new("pdf-view-current")
+                            .xsmall()
+                            .primary()
+                            .label("Back to Current Version")
+                            .on_click(cx.listener(|this, _, _, cx| this.view_current(cx))),
+                    )
+                    .into_any_element(),
             );
         }
         let statuses: Vec<Status> = (0..self.signed.list.len())
@@ -358,7 +590,29 @@ impl PdfView {
             .collect();
         let worst = statuses.iter().max_by_key(|s| rank(s))?;
         let (mark, color, words) = look(worst, cx);
-        let mut text = format!("Signed by {} · {words}", names(&self.signed.list));
+        let who = names(&self.signed.list);
+        if who.is_empty() {
+            let service = self.signed.list[0].who();
+            return Some(
+                bar.child(badge(mark, color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("Timestamped by {service} · {words}")),
+                    )
+                    .child(
+                        Button::new("pdf-signature-details")
+                            .xsmall()
+                            .ghost()
+                            .label("Details")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(PdfEvent::ShowSignatures))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let mut text = format!("Signed by {who} · {words}");
         if matches!(worst, Status::Bad(_) | Status::Unknown(_)) && self.signed.list.len() > 1 {
             let i = statuses.iter().position(|s| s == worst).unwrap_or(0);
             text = format!(
@@ -500,6 +754,8 @@ impl Render for SignatureList {
         let checking: Vec<bool> = (0..list.len())
             .map(|i| view.checking_revocation(i))
             .collect();
+        let can_long_term = view.can_add_long_term();
+        let long_term_note = view.long_term_note().map(str::to_string);
         let mut col = div()
             .id("pdf-signature-list")
             .size_full()
@@ -549,6 +805,18 @@ impl Render for SignatureList {
             }
             if s.later.signatures {
                 later.push("signatures");
+            }
+            if s.kind == SignatureKind::Timestamp {
+                col = col.child(stamp_card(
+                    i,
+                    &s,
+                    &status,
+                    &later,
+                    viewing == Some(i),
+                    pdf.clone(),
+                    cx,
+                ));
+                continue;
             }
             let mut card = div()
                 .flex()
@@ -602,6 +870,17 @@ impl Render for SignatureList {
                         None => {}
                     }
                 }
+            }
+            // No trusted time of its own, but a later document timestamp
+            // shows when it existed by.
+            if s.trusted_time(&trust).is_none()
+                && let Some(by) = s.existed_by(&trust)
+                && let Some(ts) = s.stamped_later.iter().find(|t| t.at == by)
+            {
+                card = card.child(fact(
+                    "Existed by",
+                    format!("{} (a document timestamp from {})", ts.shown, ts.service),
+                ));
             }
             if let Some(r) = &s.reason {
                 card = card.child(fact("Reason:", r.clone()));
@@ -773,8 +1052,131 @@ impl Render for SignatureList {
             );
             col = col.child(card);
         }
+        if let Some(n) = long_term_note {
+            col = col.child(div().text_xs().text_color(muted).child(n));
+        }
+        if can_long_term {
+            col = col.child(
+                div().flex().child(
+                    Button::new("pdf-add-long-term")
+                        .xsmall()
+                        .outline()
+                        .label("Add Long-Term Validation…")
+                        .tooltip(
+                            "Store what's needed to check these signatures for years, after \
+                             their Digital IDs expire",
+                        )
+                        .on_click(move |_, _, cx| pdf.update(cx, |p, cx| p.ask_long_term(cx))),
+                ),
+            );
+        }
         col.into_any_element()
     }
+}
+
+/// A document timestamp's card.
+fn stamp_card(
+    i: usize,
+    s: &Signature,
+    status: &Status,
+    later: &[&str],
+    showing: bool,
+    pdf: Entity<PdfView>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let (muted, border) = (theme.muted_foreground, theme.border);
+    let (mark, color, mut words) = look(status, cx);
+    if let Status::Good { trusted: true, .. } = status {
+        words = if later.is_empty() {
+            "unchanged since it was timestamped".into()
+        } else {
+            "changed since only by adding to it".into()
+        };
+    }
+    let fact = |v: String| div().text_xs().text_color(muted).child(v);
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .p(px(10.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(border)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(badge(mark, color))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Document timestamp"),
+                ),
+        )
+        .child(div().text_xs().child(words));
+    if let Some(ts) = s.timestamp.as_ref().filter(|t| t.check == Check::Valid) {
+        card = card.child(fact(format!("{} from {}", ts.shown, ts.service)));
+    }
+    card = card.child(fact(
+        "Shows that the document, and the signatures before it, existed then: so they can \
+         be checked for years."
+            .into(),
+    ));
+    if !later.is_empty() {
+        card = card.child(fact(format!("Changed since: {}", later.join(", "))));
+    }
+    let trust_service = matches!(status, Status::Good { trusted: false, .. })
+        .then(|| s.certificate.clone())
+        .flatten();
+    let pdf_view = pdf.clone();
+    card.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(4.))
+            .pt(px(4.))
+            .child(
+                Button::new(("pdf-sig-view", i))
+                    .xsmall()
+                    .outline()
+                    .label(if showing {
+                        "Back to Current Version"
+                    } else {
+                        "View Timestamped Version"
+                    })
+                    .on_click(move |_, _, cx| {
+                        pdf_view.update(cx, |p, cx| {
+                            if showing {
+                                p.view_current(cx)
+                            } else {
+                                p.view_signed(i, cx)
+                            }
+                        })
+                    }),
+            )
+            .when_some(trust_service, |d, der| {
+                d.child(
+                    Button::new(("pdf-sig-trust-service", i))
+                        .xsmall()
+                        .ghost()
+                        .label("Trust This Timestamp Service")
+                        .tooltip("Count the times this service gives as trusted")
+                        .on_click(move |_, window, cx| {
+                            if let Err(e) = start_trusting(Some(&der), cx) {
+                                use gpui_kit::component::WindowExt as _;
+                                window.push_notification(
+                                    gpui_kit::component::notification::Notification::error(e),
+                                    cx,
+                                );
+                            }
+                            pdf.update(cx, |_, cx| cx.notify());
+                        }),
+                )
+            }),
+    )
+    .into_any_element()
 }
 
 /// What is known about whether a signature's Digital ID was revoked, in
@@ -792,8 +1194,10 @@ fn revocation_words(s: &Signature, trust: &mdedit_core::pdf::Trust) -> String {
         }
         Revocation::Revoked { at, .. } => {
             let problem = s.revocation.problem().unwrap_or_default();
-            match s.trusted_time(trust) {
-                Some(t) if t < *at => format!("{problem} That was after it was signed."),
+            match s.existed_by(trust) {
+                Some(t) if t < *at => {
+                    format!("{problem} A trusted time shows it was signed before then.")
+                }
                 _ => problem,
             }
         }

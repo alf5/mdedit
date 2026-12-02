@@ -113,9 +113,21 @@ pub struct Signer {
     pub fingerprint: String,
 }
 
+/// Who made a signature.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SignatureKind {
+    /// A person, with a Digital ID.
+    #[default]
+    Person,
+    /// A timestamp service, over the whole document: a document timestamp,
+    /// added so the signatures before it can be checked for years to come.
+    Timestamp,
+}
+
 /// One signature in a document.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Signature {
+    pub kind: SignatureKind,
     /// The form field it is in.
     pub field: String,
     pub signer: Option<Signer>,
@@ -146,6 +158,9 @@ pub struct Signature {
     /// Whether its Digital ID (or an issuer above it) was revoked, as far
     /// as answers stored in the document say; asking online replaces it.
     pub revocation: Revocation,
+    /// Document timestamps added after it, over it: each shows it existed
+    /// by its time.
+    pub stamped_later: Vec<Timestamp>,
 }
 
 /// How a signature stands, all things considered.
@@ -181,15 +196,27 @@ impl Signature {
     /// When it was signed, by a timestamp that checks out from a service
     /// that is recognised (seconds since 1970).
     pub fn trusted_time(&self, trust: &Trust) -> Option<i64> {
-        let ts = self.timestamp.as_ref()?;
-        (ts.check == Check::Valid && (ts.known || trust.vouches_for(&ts.path, ts.at)))
-            .then_some(ts.at)
+        self.timestamp
+            .as_ref()
+            .filter(|ts| trusted(ts, trust))
+            .map(|ts| ts.at)
+    }
+
+    /// The earliest trusted time it is shown to have existed by: its own
+    /// timestamp's, or a later document timestamp's over it.
+    pub fn existed_by(&self, trust: &Trust) -> Option<i64> {
+        let later = self
+            .stamped_later
+            .iter()
+            .filter(|ts| trusted(ts, trust))
+            .map(|ts| ts.at);
+        self.trusted_time(trust).into_iter().chain(later).min()
     }
 
     /// Is its signer trusted, or issued by someone trusted, at the trusted
-    /// time it was signed, else at `now`?
+    /// time it existed by, else at `now`?
     pub fn vouched_at(&self, trust: &Trust, now: i64) -> bool {
-        let at = self.trusted_time(trust).unwrap_or(now);
+        let at = self.existed_by(trust).unwrap_or(now);
         trust.vouches_for(&self.path, at)
     }
 
@@ -206,6 +233,16 @@ impl Signature {
             Check::Valid => {}
         }
         let l = self.later;
+        if self.kind == SignatureKind::Timestamp {
+            // It vouches for when, not for what may change after.
+            let trusted = self.trusted_time(trust).is_some();
+            return Status::Good {
+                trusted,
+                changed: l.any(),
+                note: (!trusted)
+                    .then(|| "a timestamp service mdedit doesn't recognise".to_string()),
+            };
+        }
         let allows = self.allows.unwrap_or(3);
         if l.unknown {
             return Status::Unknown(
@@ -240,7 +277,7 @@ impl Signature {
         // unless a trusted time shows it was made before the revocation.
         if let (Some(problem), Revocation::Revoked { at, .. }) =
             (self.revocation.problem(), &self.revocation)
-            && self.trusted_time(trust).is_none_or(|t| t >= *at)
+            && self.existed_by(trust).is_none_or(|t| t >= *at)
         {
             return Status::Bad(problem);
         }
@@ -257,6 +294,11 @@ impl Signature {
                     ));
                 }
                 Some(_) => {}
+                // A later document timestamp shows it existed while its
+                // Digital ID was valid.
+                None if self
+                    .existed_by(trust)
+                    .is_some_and(|by| (from..=to).contains(&by)) => {}
                 None if now > to => {
                     note = Some(format!(
                         "its Digital ID expired on {}, and no trusted time shows it was signed \
@@ -286,13 +328,25 @@ impl Signature {
         revocation::check_online(&self.path.certificates(), fetch, now)
     }
 
-    /// The signer's name, or a stand-in.
+    /// The signer's name (a timestamp service's, for a document
+    /// timestamp), or a stand-in.
     pub fn who(&self) -> &str {
+        if self.kind == SignatureKind::Timestamp
+            && let Some(ts) = &self.timestamp
+        {
+            return &ts.service;
+        }
         self.signer
             .as_ref()
             .map(|s| s.name.as_str())
             .unwrap_or("an unknown signer")
     }
+}
+
+/// Does a timestamp check out, from a service that is recognised or
+/// trusted?
+fn trusted(ts: &Timestamp, trust: &Trust) -> bool {
+    ts.check == Check::Valid && (ts.known || trust.vouches_for(&ts.path, ts.at))
 }
 
 impl Document {
@@ -325,12 +379,26 @@ impl Document {
             };
             out.push(self.check_one(&mut versions, field, id, &dict, &stored));
         }
+        // Each document timestamp shows that what it covers existed by
+        // its time.
+        let stamps: Vec<(usize, Timestamp)> = out
+            .iter()
+            .filter(|s| s.kind == SignatureKind::Timestamp && s.check == Check::Valid)
+            .filter_map(|s| Some((s.signed_len, s.timestamp.clone()?)))
+            .collect();
+        for s in &mut out {
+            s.stamped_later = stamps
+                .iter()
+                .filter(|(len, _)| *len > s.signed_len)
+                .map(|(_, ts)| ts.clone())
+                .collect();
+        }
         out
     }
 
     /// The revocation answers and certificates kept in the document's
     /// security store (`/DSS`) for checking its signatures later.
-    pub(super) fn stored_evidence(&self) -> Evidence {
+    pub fn stored_evidence(&self) -> Evidence {
         let mut out = Evidence::default();
         let xref = self.pdf.xref();
         let Some(dss) = xref
@@ -390,6 +458,7 @@ impl Document {
     ) -> Signature {
         let bytes = versions.bytes;
         let mut sig = Signature {
+            kind: SignatureKind::Person,
             field,
             signer: None,
             signed_at: None,
@@ -405,6 +474,7 @@ impl Document {
             valid: None,
             certificate: None,
             revocation: Revocation::NotChecked,
+            stamped_later: Vec::new(),
         };
         let range: Vec<i64> = dict
             .get::<Array<'_>>(b"ByteRange")
@@ -473,6 +543,9 @@ impl Document {
             .get::<Name<'_>>(b"SubFilter")
             .map(|n| n.as_str().to_string())
             .unwrap_or_default();
+        if sub == "ETSI.RFC3161" {
+            return self.check_document_timestamp(versions, sig, contents, &parts, later);
+        }
         if !matches!(sub.as_str(), "adbe.pkcs7.detached" | "ETSI.CAdES.detached") {
             sig.check = Check::Unsupported(format!(
                 "Signatures of this kind ({sub}) can't be checked yet."
@@ -503,6 +576,44 @@ impl Document {
                 sig.signer = signer;
             }
         }
+        sig
+    }
+}
+
+impl Document {
+    /// A document timestamp: a timestamp service's token over the file
+    /// around it.
+    fn check_document_timestamp(
+        &self,
+        versions: &mut Versions<'_>,
+        mut sig: Signature,
+        contents: Option<Vec<u8>>,
+        parts: &[&[u8]],
+        later: bool,
+    ) -> Signature {
+        sig.kind = SignatureKind::Timestamp;
+        if later {
+            sig.later = versions.changes(sig.signed_len, self);
+        }
+        // The hole is padded with zeros after the token.
+        let token = contents.as_deref().and_then(|c| {
+            SliceReader::new(c)
+                .ok()?
+                .tlv_bytes()
+                .ok()
+                .map(<[u8]>::to_vec)
+        });
+        let Some(token) = token else {
+            sig.check = Check::Broken("It holds no timestamp.".into());
+            return sig;
+        };
+        let ts = super::timestamp::check_document(&token, parts);
+        sig.check = ts.check.clone();
+        sig.signer = ts.certificate.as_deref().and_then(describe_certificate);
+        sig.signed_at = (!ts.shown.is_empty()).then(|| ts.shown.clone());
+        sig.path = ts.path.clone();
+        sig.certificate = ts.certificate.clone();
+        sig.timestamp = Some(ts);
         sig
     }
 }
@@ -978,6 +1089,9 @@ struct Snapshot {
     /// Signature widgets, the same way.
     signatures: HashMap<ObjectIdentifier, [u8; 32]>,
     loose_signatures: Vec<[u8; 32]>,
+    /// Signature widgets that are unseen document timestamps: adding one
+    /// (with validation data) is no change, whatever a signer allowed.
+    stamps: HashSet<ObjectIdentifier>,
     /// All of it was read: nothing was cut short.
     complete: bool,
 }
@@ -1018,6 +1132,7 @@ impl Snapshot {
             loose_forms: Vec::new(),
             signatures: HashMap::new(),
             loose_signatures: Vec::new(),
+            stamps: HashSet::new(),
             complete: true,
         };
         for page in pages.iter() {
@@ -1074,6 +1189,11 @@ impl Snapshot {
                         comments.push(print);
                         continue;
                     } else if is_signature_widget(&annot) {
+                        if let Some(id) = id
+                            && is_unseen_timestamp(&annot)
+                        {
+                            snap.stamps.insert(id);
+                        }
                         (&mut snap.signatures, &mut snap.loose_signatures)
                     } else {
                         (&mut snap.forms, &mut snap.loose_forms)
@@ -1137,7 +1257,7 @@ impl Snapshot {
             signatures: now
                 .signatures
                 .keys()
-                .any(|k| !self.signatures.contains_key(k))
+                .any(|k| !self.signatures.contains_key(k) && !now.stamps.contains(k))
                 || altered(&self.signatures, &now.signatures)
                 || now
                     .loose_signatures
@@ -1146,6 +1266,36 @@ impl Snapshot {
             unknown: !self.complete || !now.complete,
         }
     }
+}
+
+/// A widget with no size on the page, or hidden, whose field holds a
+/// document timestamp. PAdES lets these (and the validation data with
+/// them) be added to any signed document: they show nothing.
+fn is_unseen_timestamp(annot: &Dict<'_>) -> bool {
+    let rect: Vec<f64> = annot
+        .get::<Array<'_>>(b"Rect")
+        .map(|a| a.iter::<f64>().collect())
+        .unwrap_or_default();
+    let flat = match rect[..] {
+        [x0, y0, x1, y1] => x0 == x1 || y0 == y1,
+        _ => rect.is_empty(),
+    };
+    let hidden = annot.get::<i64>(b"F").is_some_and(|f| f & 2 != 0);
+    if !flat && !hidden {
+        return false;
+    }
+    let mut d = annot.clone();
+    for _ in 0..MAX_FIELD_DEPTH {
+        if let Some(v) = d.get::<Dict<'_>>(b"V") {
+            return v.get::<Name<'_>>(b"SubFilter").as_ref().map(Name::as_str)
+                == Some("ETSI.RFC3161");
+        }
+        match d.get::<Dict<'_>>(b"Parent") {
+            Some(p) => d = p,
+            None => return false,
+        }
+    }
+    false
 }
 
 fn is_signature_widget(annot: &Dict<'_>) -> bool {
@@ -1681,6 +1831,7 @@ mod tests {
             loose_forms: Vec::new(),
             signatures: map(sigs),
             loose_signatures: Vec::new(),
+            stamps: HashSet::new(),
             complete: true,
         }
     }
@@ -1717,6 +1868,7 @@ mod tests {
         let gone = then.against(&snap(&[(10, 1)], &[]));
         assert!(gone.removed);
         let s = Signature {
+            kind: SignatureKind::Person,
             field: String::new(),
             signer: None,
             signed_at: None,
@@ -1732,6 +1884,7 @@ mod tests {
             valid: None,
             certificate: None,
             revocation: Revocation::NotChecked,
+            stamped_later: Vec::new(),
         };
         assert_eq!(
             s.status(&nobody()),

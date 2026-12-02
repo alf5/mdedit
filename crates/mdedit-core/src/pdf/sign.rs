@@ -36,6 +36,8 @@ use super::{Document, decode_text};
 
 /// Room left for the signature: a few certificates, and a timestamp later.
 const SIG_BYTES: usize = 16_384;
+/// Room for a document timestamp: a token and its service's certificates.
+const STAMP_BYTES: usize = 16_384;
 const BYTE_RANGE_HOLE: &str = "[0 0000000000 0000000000 0000000000]";
 /// How long a personal Digital ID made here lasts.
 const PERSONAL_YEARS: u64 = 5;
@@ -273,6 +275,18 @@ impl DigitalId {
             }
         };
         DigitalId::from_parts(cert, Vec::new(), &key_der)
+    }
+
+    /// One from an issuer, for tests: its certificate, the issuers above,
+    /// and its key.
+    #[cfg(test)]
+    pub(crate) fn from_keyed(
+        cert: Certificate,
+        chain: Vec<Certificate>,
+        key: &p256::ecdsa::SigningKey,
+    ) -> DigitalId {
+        let der = key.to_pkcs8_der().unwrap();
+        DigitalId::from_parts(cert, chain, der.as_bytes()).unwrap()
     }
 
     /// Write it as a `.p12` file, locked with `password`.
@@ -559,7 +573,6 @@ pub fn sign_with(
     let pages = doc.pdf.pages();
     let page = pages.get(spec.page).ok_or(SignError::NoSuchPage)?;
     let page_id = page.raw().obj_id().ok_or(SignError::Damaged)?;
-    let root = write::parse_ref(&tail.root).ok_or(SignError::Damaged)?;
 
     let mut next = tail.size;
     let (sig, widget, look) = (next, next + 1, next + 2);
@@ -596,7 +609,7 @@ pub fn sign_with(
     });
 
     // The field and its widget, as one.
-    let name = field_name(&doc);
+    let name = field_name(&doc, "Signature");
     objects.push(Obj {
         num: widget,
         generation: 0,
@@ -651,8 +664,107 @@ pub fn sign_with(
         body: dict.into_bytes(),
     });
 
+    finish(
+        original,
+        &tail,
+        &catalog,
+        page.raw(),
+        objects,
+        next,
+        (sig, widget),
+        spec.lock,
+        SIG_BYTES,
+        |parts| {
+            let digest = id.hash(parts);
+            let cms = id.cms(&digest).map_err(SignError::Failed)?;
+            match stamp {
+                Some(stamp) => with_timestamp(&cms, stamp),
+                None => Ok(cms),
+            }
+        },
+    )
+}
+
+/// `original` with a document timestamp from `stamp` added: a timestamp
+/// service's signed word that the whole file, as it is, existed now. It
+/// shows nothing on the pages, and it is what keeps the signatures before
+/// it (and the validation data stored for them) checkable for years.
+pub fn timestamp_document(original: &Arc<Vec<u8>>, stamp: Stamp<'_>) -> Result<Vec<u8>, SignError> {
+    let tail = write::read_tail(original).ok_or(SignError::Damaged)?;
+    if tail.encrypted {
+        return Err(SignError::Encrypted);
+    }
+    let doc = Document::open(original.clone(), "").map_err(|_| SignError::Damaged)?;
+    let xref = doc.pdf.xref();
+    let catalog = xref
+        .get::<Dict<'_>>(xref.root_id())
+        .ok_or(SignError::Damaged)?;
+    let pages = doc.pdf.pages();
+    let page = pages.first().ok_or(SignError::NoSuchPage)?;
+    let page_id = page.raw().obj_id().ok_or(SignError::Damaged)?;
+    let mut next = tail.size;
+    let (sig, widget) = (next, next + 1);
+    next += 2;
+    let objects = vec![
+        Obj {
+            num: widget,
+            generation: 0,
+            body: format!(
+                "<< /Type /Annot /Subtype /Widget /FT /Sig /T {} /V {sig} 0 R /F 132 /P {} {} R \
+                 /Rect [0 0 0 0] >>",
+                write::text_string(&field_name(&doc, "Timestamp")),
+                page_id.obj_number,
+                page_id.gen_number,
+            )
+            .into_bytes(),
+        },
+        Obj {
+            num: sig,
+            generation: 0,
+            body: format!(
+                "<< /Type /DocTimeStamp /Filter /Adobe.PPKLite /SubFilter /ETSI.RFC3161 \
+                 /ByteRange {BYTE_RANGE_HOLE} /Contents <{}> >>",
+                "0".repeat(STAMP_BYTES * 2)
+            )
+            .into_bytes(),
+        },
+    ];
+    finish(
+        original,
+        &tail,
+        &catalog,
+        page.raw(),
+        objects,
+        next,
+        (sig, widget),
+        false,
+        STAMP_BYTES,
+        |parts| stamp(&parts.concat()).map_err(SignError::Timestamp),
+    )
+}
+
+/// The rest of adding signature field `widget`, whose signature is `sig`,
+/// to `page`: the page's annotations, the form's field list and the
+/// catalog (with the lock, if `lock`). Then the update is appended, the
+/// hole (`room` bytes) placed, and what `contents` makes of the signed
+/// parts written into it.
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    original: &[u8],
+    tail: &write::Tail,
+    catalog: &Dict<'_>,
+    page: &Dict<'_>,
+    mut objects: Vec<Obj>,
+    next: u32,
+    (sig, widget): (u32, u32),
+    lock: bool,
+    room: usize,
+    contents: impl FnOnce(&[&[u8]]) -> Result<Vec<u8>, SignError>,
+) -> Result<Vec<u8>, SignError> {
+    let page_id = page.obj_id().ok_or(SignError::Damaged)?;
+    let root = write::parse_ref(&tail.root).ok_or(SignError::Damaged)?;
     // The page, with the widget among its annotations.
-    let raw = page.raw();
+    let raw = page;
     let mut annots: Vec<String> = raw
         .get::<Array<'_>>(b"Annots")
         .map(|a| wrap(a.data(), b"[", b"]"))
@@ -717,7 +829,7 @@ pub fn sign_with(
     if !catalog_extra.is_empty() {
         replaced.push(b"AcroForm");
     }
-    if spec.lock {
+    if lock {
         replaced.push(b"Perms");
         catalog_extra.push_str(&format!(" /Perms << /DocMDP {sig} 0 R >>"));
     }
@@ -729,7 +841,7 @@ pub fn sign_with(
         });
     }
 
-    let mut out = write::append(original, &tail, objects, next);
+    let mut out = write::append(original, tail, objects, next);
 
     // Where the holes ended up, then what they hold.
     let find = |hay: &[u8], needle: &[u8], from: usize| {
@@ -746,7 +858,7 @@ pub fn sign_with(
     .ok_or(SignError::Damaged)?
         + "/ByteRange ".len();
     let b = find(&out, b"/Contents <", range_at).ok_or(SignError::Damaged)? + "/Contents ".len();
-    let c = b + SIG_BYTES * 2 + 2;
+    let c = b + room * 2 + 2;
     let d = out.len() - c;
     let range = format!("[0 {b} {c} {d}]");
     if range.len() > BYTE_RANGE_HOLE.len() {
@@ -756,12 +868,8 @@ pub fn sign_with(
     }
     let padded = format!("{range:<width$}", width = BYTE_RANGE_HOLE.len());
     out[range_at..range_at + padded.len()].copy_from_slice(padded.as_bytes());
-    let digest = id.hash(&[&out[..b], &out[c..]]);
-    let mut cms = id.cms(&digest).map_err(SignError::Failed)?;
-    if let Some(stamp) = stamp {
-        cms = with_timestamp(&cms, stamp)?;
-    }
-    if cms.len() > SIG_BYTES {
+    let cms = contents(&[&out[..b], &out[c..]])?;
+    if cms.len() > room {
         return Err(SignError::Failed(
             "The signature is too large for the room left for it.".into(),
         ));
@@ -804,8 +912,9 @@ fn with_timestamp(cms: &[u8], stamp: Stamp<'_>) -> Result<Vec<u8>, SignError> {
     .map_err(failed)
 }
 
-/// A name for the new field that no other top-level field has.
-fn field_name(doc: &Document) -> String {
+/// A name for the new field, `prefix` and a number, that no other
+/// top-level field has.
+fn field_name(doc: &Document, prefix: &str) -> String {
     let xref = doc.pdf.xref();
     let taken: Vec<String> = xref
         .get::<Dict<'_>>(xref.root_id())
@@ -821,14 +930,14 @@ fn field_name(doc: &Document) -> String {
         })
         .unwrap_or_default();
     (1..)
-        .map(|n| format!("Signature{n}"))
+        .map(|n| format!("{prefix}{n}"))
         .find(|n| !taken.contains(n))
         .unwrap_or_default()
 }
 
 /// A dictionary's body (`data`, without its `<< >>`) less `drop`, plus
 /// `extra`, as a whole dictionary.
-fn rewrite(data: &[u8], drop: &[&[u8]], extra: &str) -> Result<Vec<u8>, SignError> {
+pub(super) fn rewrite(data: &[u8], drop: &[&[u8]], extra: &str) -> Result<Vec<u8>, SignError> {
     let whole = wrap(data, b"<<", b">>");
     let entries = write::dict_entries(&whole).ok_or(SignError::Damaged)?;
     let mut body = b"<< ".to_vec();
@@ -848,7 +957,7 @@ fn rewrite(data: &[u8], drop: &[&[u8]], extra: &str) -> Result<Vec<u8>, SignErro
 }
 
 /// `data` between `open` and `close`, unless it already is.
-fn wrap(data: &[u8], open: &[u8], close: &[u8]) -> Vec<u8> {
+pub(super) fn wrap(data: &[u8], open: &[u8], close: &[u8]) -> Vec<u8> {
     let t = data.trim_ascii();
     if t.starts_with(open) && t.ends_with(close) {
         t.to_vec()

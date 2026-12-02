@@ -87,7 +87,7 @@ pub fn token_from_reply(reply: &[u8], signature: &[u8], nonce: &[u8]) -> Result<
         .ok_or("The timestamp service sent no timestamp.")?
         .to_der()
         .map_err(|_| "The timestamp service's reply can't be read.".to_string())?;
-    let (ts, tst) = read(&token, signature);
+    let (ts, tst) = read(&token, &[signature], "It is for a different signature.");
     if let Check::Broken(why) | Check::Unsupported(why) = ts.check {
         return Err(format!(
             "The timestamp service's timestamp doesn't check out: {why}"
@@ -102,7 +102,17 @@ pub fn token_from_reply(reply: &[u8], signature: &[u8], nonce: &[u8]) -> Result<
 
 /// Check a timestamp found in a signature whose value is `signature`.
 pub(super) fn check(token: &[u8], signature: &[u8]) -> Timestamp {
-    read(token, signature).0
+    read(token, &[signature], "It is for a different signature.").0
+}
+
+/// Check a document timestamp: one over `parts`, the file around it.
+pub(super) fn check_document(token: &[u8], parts: &[&[u8]]) -> Timestamp {
+    read(
+        token,
+        parts,
+        "The document was changed after it was timestamped.",
+    )
+    .0
 }
 
 /// What matters in a timestamp's contents (TSTInfo), read leniently:
@@ -172,7 +182,9 @@ fn generalized_time(t: &[u8]) -> Option<i64> {
     Some(at.timestamp().as_second())
 }
 
-fn read(token: &[u8], signature: &[u8]) -> (Timestamp, Option<Tst>) {
+/// A timestamp over `parts`, read and checked; `other` is what to say if it
+/// is over something else.
+fn read(token: &[u8], parts: &[&[u8]], other: &str) -> (Timestamp, Option<Tst>) {
     let mut ts = Timestamp {
         at: 0,
         shown: String::new(),
@@ -227,8 +239,8 @@ fn read(token: &[u8], signature: &[u8]) -> (Timestamp, Option<Tst>) {
         ts.check = Check::Unsupported("It uses a hash that can't be checked.".into());
         return (ts, None);
     };
-    if imprint.hashed_message.as_bytes() != hash.digest(&[signature]) {
-        return broken(ts, "It is for a different signature.");
+    if imprint.hashed_message.as_bytes() != hash.digest(parts) {
+        return broken(ts, other);
     }
     if let Some(why) = timestamp_problem(&checked.cert, &checked.certs, ts.at) {
         ts.known = false;

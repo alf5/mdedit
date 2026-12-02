@@ -1583,6 +1583,7 @@ impl Render for PdfView {
         let confirm = self.render_confirm(cx);
         let signed_bar = self.render_signed_bar(cx);
         let ask = self.render_ask_comments(cx);
+        let long_term = self.render_long_term(cx);
         let sign_dialog = self.render_sign_dialog(cx);
         let this = cx.entity();
         let measure = canvas(
@@ -1633,6 +1634,7 @@ impl Render for PdfView {
                 .children(pad)
                 .children(confirm)
                 .children(ask)
+                .children(long_term)
                 .children(sign_dialog),
         )
     }
@@ -2456,6 +2458,74 @@ pub(crate) mod tests {
         assert!(!again.read_with(cx, |v, _| v.checking_revocation(0)));
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
         let _ = (h, h2);
+    }
+
+    #[gpui_kit::test]
+    fn long_term_validation_is_asked_for_then_saved(cx: &mut TestAppContext) {
+        let original = signed_fixture("signed-rsa.pdf");
+        let (h, view) = open(cx, original.clone());
+        cx.update(|cx| crate::state::AppState::update_prefs(cx, |p| p.timestamp_server = None));
+        view.update(cx, |v, _| {
+            v.signed.fetch = Arc::new(|_: &mdedit_core::pdf::Request| Err("offline".to_string()))
+        });
+        // A Digital ID its owner made, no timestamp and no service: there's
+        // nothing to store, and it says so.
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.can_add_long_term());
+                v.ask_long_term(cx);
+                v.add_long_term(false, cx);
+                assert!(v.adding_long_term());
+            })
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(!v.adding_long_term());
+            let e = v.long_term_error().expect("an error");
+            assert!(e.starts_with("There was nothing to store."), "{e}");
+            assert!(!v.signing_pending());
+        });
+        // An answer got earlier (here, a certificate) is something to store.
+        let mut known = mdedit_core::pdf::Evidence::default();
+        let other = mdedit_core::pdf::DigitalId::create(
+            "Some Issuer",
+            None,
+            mdedit_core::pdf::KeyKind::P256,
+        )
+        .unwrap();
+        assert!(known.add_cert(&other.certificate_der()));
+        view.update(cx, |v, _| {
+            v.signed.gathered.insert(0, known);
+        });
+        cx.update(|cx| view.update(cx, |v, cx| v.add_long_term(false, cx)));
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(v.long_term_error().is_none());
+            assert!(v.signing_pending(), "handed to the save");
+            let note = v.long_term_note().unwrap();
+            assert!(note.contains("were stored"), "{note}");
+        });
+        let bytes = cx.update(|cx| view.update(cx, |v, cx| v.bytes_to_save(cx).unwrap()));
+        assert!(bytes.starts_with(&original), "appended");
+        cx.update(|cx| view.update(cx, |v, cx| v.mark_saved(bytes, cx)));
+        frames(cx, h);
+        assert_eq!(
+            status(cx, &view),
+            Status::Good {
+                trusted: false,
+                changed: false,
+                note: None,
+            },
+            "storing validation data is no change"
+        );
+        // Escape puts the question away.
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.ask_long_term(cx);
+                assert!(v.cancel_signed(cx));
+                assert!(v.long_term_error().is_none() && !v.adding_long_term());
+            })
+        });
     }
 
     #[gpui_kit::test]

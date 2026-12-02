@@ -155,7 +155,7 @@ impl Evidence {
     /// An OCSP answer: a whole response, or its signed part alone (as
     /// documents store them both ways). False if it isn't one that says
     /// anything.
-    pub(super) fn add_ocsp(&mut self, der: &[u8]) -> bool {
+    pub fn add_ocsp(&mut self, der: &[u8]) -> bool {
         if self.ocsps.len() >= MAX_ITEMS {
             return false;
         }
@@ -182,7 +182,7 @@ impl Evidence {
         true
     }
 
-    pub(super) fn add_crl(&mut self, der: &[u8]) -> bool {
+    pub fn add_crl(&mut self, der: &[u8]) -> bool {
         if self.crls.len() >= MAX_ITEMS {
             return false;
         }
@@ -195,7 +195,7 @@ impl Evidence {
         true
     }
 
-    pub(super) fn add_cert(&mut self, der: &[u8]) -> bool {
+    pub fn add_cert(&mut self, der: &[u8]) -> bool {
         if self.certs.len() >= MAX_ITEMS {
             return false;
         }
@@ -225,7 +225,7 @@ impl Evidence {
         }
     }
 
-    pub(super) fn extend(&mut self, other: &Evidence) {
+    pub fn extend(&mut self, other: &Evidence) {
         for (d, _) in &other.ocsps {
             self.add_ocsp(d);
         }

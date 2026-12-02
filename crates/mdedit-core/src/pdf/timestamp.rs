@@ -160,9 +160,13 @@ fn generalized_time(t: &[u8]) -> Option<i64> {
         return None;
     }
     let n = |r: std::ops::Range<usize>| digits[r].parse::<i64>().ok();
-    let date = jiff::civil::date(n(0..4)? as i16, n(4..6)? as i8, n(6..8)? as i8);
+    // From a service not yet shown to be one: a date that can't be is
+    // no date, not a crash.
+    let date = jiff::civil::Date::new(n(0..4)? as i16, n(4..6)? as i8, n(6..8)? as i8).ok()?;
+    let time =
+        jiff::civil::Time::new(n(8..10)? as i8, n(10..12)? as i8, n(12..14)? as i8, 0).ok()?;
     let at = date
-        .at(n(8..10)? as i8, n(10..12)? as i8, n(12..14)? as i8, 0)
+        .to_datetime(time)
         .to_zoned(jiff::tz::TimeZone::UTC)
         .ok()?;
     Some(at.timestamp().as_second())
@@ -389,6 +393,22 @@ pub(crate) mod tests {
         );
         assert_eq!(generalized_time(b"20261202125307+0800"), None);
         assert_eq!(generalized_time(b"2026120212"), None);
+        // Impossible dates and times are refused, not a crash.
+        for bad in [
+            &b"20261302125307Z"[..],
+            b"20260231125307Z",
+            b"20261200125307Z",
+            b"20261202245307Z",
+            b"20261202126007Z",
+            b"99999999999999Z",
+        ] {
+            assert_eq!(
+                generalized_time(bad),
+                None,
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 
     /// A real reply from DigiCert (`openssl ts -query -data` over "hello\n",

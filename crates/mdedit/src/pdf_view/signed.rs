@@ -557,7 +557,7 @@ impl Render for SignatureList {
             let mine = fingerprint.as_deref().is_some_and(|f| own(cx, f));
             // Trusted through an issuer: nothing to trust or stop trusting
             // here.
-            let through_issuer = !mine && !is_trusted && trust.vouches_for(&s.path);
+            let through_issuer = !mine && !is_trusted && s.vouched(&trust);
             let fingerprint = fingerprint.filter(|_| !mine && !through_issuer);
             let certificate = s.certificate.clone();
             let pdf_view = pdf.clone();
@@ -669,11 +669,13 @@ impl Render for SignatureList {
     }
 }
 
-/// Trust a certificate (DER): keep it with the trusted ones.
+/// Trust a signer's or timestamp service's certificate (DER) for its own
+/// signatures: never as an issuer, whatever it says it may do. Issuers are
+/// added in Settings.
 fn start_trusting(certificate: Option<&[u8]>, cx: &mut App) -> Result<(), String> {
     let der = certificate.ok_or("This signature's certificate can't be read.")?;
     let store = AppState::trusted(cx).ok_or("There's nowhere to keep trusted certificates.")?;
-    store.add(der)?;
+    store.add_signer(der)?;
     AppState::trust_changed(cx);
     Ok(())
 }

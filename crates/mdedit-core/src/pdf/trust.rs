@@ -3,8 +3,10 @@
 //! A certificate is believed when the person trusts it, or when it was
 //! issued (directly or through others) by an issuer they trust: a company
 //! that gives its people Digital IDs can be trusted once, for all of them.
-//! Only a certificate marked as an issuer can vouch for another, so trusting
-//! one person never makes their signatures on other certificates count.
+//! Only a certificate marked as an issuer, and added as one, can vouch for
+//! another: trusting someone from their signature trusts that one
+//! certificate, whatever it says it may do. An issuer vouches only within
+//! its dates and only as far down as it allows (its path length).
 //!
 //! Timestamp services are recognised separately, by the roots of the
 //! widely used ones (taken from Mozilla's list: see `roots/README.md`), so
@@ -208,8 +210,39 @@ pub fn read_certificate(data: &[u8]) -> Option<Vec<u8>> {
     cert.to_der().ok()
 }
 
+/// How many issuers may stand below `cert` before a signer's certificate,
+/// if it limits that.
+fn path_len(cert: &Certificate) -> Option<usize> {
+    let ext = cert
+        .tbs_certificate
+        .extensions
+        .as_ref()?
+        .iter()
+        .find(|e| e.extn_id == oid("2.5.29.19"))?;
+    let b = BasicConstraints::from_der(ext.extn_value.as_bytes()).ok()?;
+    b.path_len_constraint.map(usize::from)
+}
+
+/// May `cert` vouch for a certificate with `below` issuers between them?
+fn reaches(cert: &Certificate, below: usize) -> bool {
+    path_len(cert).is_none_or(|max| below <= max)
+}
+
+/// When a certificate is valid, in seconds since 1970.
+pub(super) fn validity(cert: &Certificate) -> (i64, i64) {
+    let v = &cert.tbs_certificate.validity;
+    let secs = |t: x509_cert::time::Time| t.to_unix_duration().as_secs() as i64;
+    (secs(v.not_before), secs(v.not_after))
+}
+
+fn valid_at(cert: &Certificate, at: i64) -> bool {
+    let (from, to) = validity(cert);
+    from <= at && at <= to
+}
+
 /// The certificates from `leaf` up through issuers found in `pool`, each
-/// shown to have signed the one before.
+/// shown to have signed the one before and to allow that many issuers
+/// below it.
 fn chain(leaf: &Certificate, pool: &[Certificate]) -> Vec<Certificate> {
     let mut out = vec![leaf.clone()];
     while out.len() < MAX_CHAIN {
@@ -222,6 +255,7 @@ fn chain(leaf: &Certificate, pool: &[Certificate]) -> Vec<Certificate> {
             c.tbs_certificate.subject == tbs.issuer
                 && !out.contains(c)
                 && is_issuer(c)
+                && reaches(c, out.len() - 1)
                 && signed_by(top, &c.tbs_certificate.subject_public_key_info)
         });
         match next {
@@ -241,6 +275,8 @@ pub struct CertPath {
     /// The last certificate, when it names an issuer the signature didn't
     /// include: a trusted issuer may still have signed it.
     open_top: Option<Vec<u8>>,
+    /// When each is valid, in seconds since 1970.
+    valid: Vec<(i64, i64)>,
 }
 
 impl CertPath {
@@ -254,6 +290,7 @@ impl CertPath {
         CertPath {
             fingerprints: chain.iter().map(fingerprint).collect(),
             open_top: chain.last().filter(|_| open).and_then(|c| c.to_der().ok()),
+            valid: chain.iter().map(validity).collect(),
         }
     }
 
@@ -265,11 +302,12 @@ impl CertPath {
 
 /// The certificates the person trusts.
 pub struct Trust {
+    /// Every trusted certificate, as a signer.
     fingerprints: HashSet<String>,
-    /// Those that are issuers, for vouching for certificates whose
-    /// signature didn't include them.
-    issuers: Vec<Certificate>,
-    vouched: Mutex<HashMap<Vec<u8>, bool>>,
+    /// Those trusted as issuers, with their fingerprints.
+    issuers: Vec<(String, Certificate)>,
+    /// For each open top seen, which issuers signed it.
+    signed: Mutex<HashMap<Vec<u8>, Vec<usize>>>,
 }
 
 impl std::fmt::Debug for Trust {
@@ -288,8 +326,9 @@ impl Default for Trust {
 }
 
 impl Trust {
-    /// Trust these: certificates by fingerprint alone, and whole
-    /// certificates (DER).
+    /// Trust these: signers by fingerprint, whose certificates vouch for
+    /// nobody else, and certificates (DER) the person added themselves,
+    /// those of them that are issuers vouching for the IDs they issued.
     pub fn new(
         fingerprints: impl IntoIterator<Item = String>,
         certificates: impl IntoIterator<Item = Vec<u8>>,
@@ -303,15 +342,16 @@ impl Trust {
             let Ok(cert) = Certificate::from_der(&der) else {
                 continue;
             };
-            fps.insert(fingerprint(&cert));
+            let fp = fingerprint(&cert);
+            fps.insert(fp.clone());
             if is_issuer(&cert) {
-                issuers.push(cert);
+                issuers.push((fp, cert));
             }
         }
         Trust {
             fingerprints: fps,
             issuers,
-            vouched: Mutex::new(HashMap::new()),
+            signed: Mutex::new(HashMap::new()),
         }
     }
 
@@ -320,23 +360,45 @@ impl Trust {
         self.fingerprints.contains(fingerprint)
     }
 
-    /// Is the signer at the start of `path` trusted, or issued by someone
-    /// who is?
-    pub fn vouches_for(&self, path: &CertPath) -> bool {
-        if path.fingerprints.iter().any(|f| self.trusts(f)) {
+    /// Is the signer at the start of `path` trusted, or issued by an
+    /// issuer who is, with every issuer between valid at `at` (seconds
+    /// since 1970: when it was signed, or now)? The signer's own dates are
+    /// judged by the signature's status.
+    pub fn vouches_for(&self, path: &CertPath, at: i64) -> bool {
+        let fps = &path.fingerprints;
+        if fps.first().is_some_and(|f| self.trusts(f)) {
             return true;
         }
+        let valid = |i: usize| path.valid.get(i).is_some_and(|&(f, t)| f <= at && at <= t);
+        // An issuer the signature included (the chain kept to its limits).
+        for (i, f) in fps.iter().enumerate().skip(1) {
+            if !valid(i) {
+                return false;
+            }
+            if self.issuers.iter().any(|(fp, _)| fp == f) {
+                return true;
+            }
+        }
+        // One it didn't include, above the last it did.
         let Some(top) = &path.open_top else {
             return false;
         };
-        let mut cache = self.vouched.lock().unwrap_or_else(|e| e.into_inner());
-        *cache.entry(top.clone()).or_insert_with(|| {
-            Certificate::from_der(top).is_ok_and(|top| {
-                self.issuers.iter().any(|i| {
+        let mut cache = self.signed.lock().unwrap_or_else(|e| e.into_inner());
+        let signers = cache.entry(top.clone()).or_insert_with(|| {
+            let Ok(top) = Certificate::from_der(top) else {
+                return Vec::new();
+            };
+            (self.issuers.iter().enumerate())
+                .filter(|(_, (_, i))| {
                     i.tbs_certificate.subject == top.tbs_certificate.issuer
                         && signed_by(&top, &i.tbs_certificate.subject_public_key_info)
                 })
-            })
+                .map(|(n, _)| n)
+                .collect()
+        });
+        signers.iter().any(|&n| {
+            let issuer = &self.issuers[n].1;
+            valid_at(issuer, at) && reaches(issuer, fps.len() - 1)
         })
     }
 }
@@ -428,7 +490,7 @@ pub(super) fn from_known_root(leaf: &Certificate, pool: &[Certificate]) -> bool 
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::str::FromStr as _;
     use std::time::Duration;
@@ -478,6 +540,26 @@ pub(super) mod tests {
             CertificateBuilder::new(profile, serial, validity, subject, spki, signer).unwrap();
         let cert = builder.build::<p256::ecdsa::DerSignature>().unwrap();
         (key, cert)
+    }
+
+    /// An issuer under `issuer` allowing `path_len` issuers below it.
+    fn sub_ca(
+        name: &str,
+        issuer: &(p256::ecdsa::SigningKey, Certificate),
+        path_len: Option<u8>,
+    ) -> (p256::ecdsa::SigningKey, Certificate) {
+        let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+        let spki = SubjectPublicKeyInfoOwned::from_key(*key.verifying_key()).unwrap();
+        let profile = Profile::SubCA {
+            issuer: issuer.1.tbs_certificate.subject.clone(),
+            path_len_constraint: path_len,
+        };
+        let serial = SerialNumber::new(&[7, 8, 9]).unwrap();
+        let validity = Validity::from_now(Duration::from_secs(3600 * 24 * 365 * 40)).unwrap();
+        let subject = Name::from_str(&format!("CN={name}")).unwrap();
+        let builder =
+            CertificateBuilder::new(profile, serial, validity, subject, spki, &issuer.0).unwrap();
+        (key, builder.build::<p256::ecdsa::DerSignature>().unwrap())
     }
 
     /// Extended key usage for timestamps, marked critical as RFC 3161
@@ -558,28 +640,79 @@ pub(super) mod tests {
         // The signature carries Alice's certificate and the middle one.
         let path = CertPath::of(&alice.1, std::slice::from_ref(&middle.1));
         assert_eq!(path.fingerprints().len(), 2);
-        assert!(!Trust::default().vouches_for(&path));
+        let now = jiff::Timestamp::now().as_second();
+        assert!(!Trust::default().vouches_for(&path, now));
         let der = |c: &Certificate| c.to_der().unwrap();
         // Trusting the root, which the signature didn't include.
         let by_root = Trust::new([], [der(&root.1)]);
-        assert!(by_root.vouches_for(&path));
-        // Trusting the middle issuer by fingerprint.
-        assert!(Trust::new([fingerprint(&middle.1)], []).vouches_for(&path));
+        assert!(by_root.vouches_for(&path, now));
+        // Trusting the middle issuer, which it did.
+        assert!(Trust::new([], [der(&middle.1)]).vouches_for(&path, now));
         // Trusting Alice herself.
-        assert!(Trust::new([], [der(&alice.1)]).vouches_for(&path));
+        assert!(Trust::new([], [der(&alice.1)]).vouches_for(&path, now));
+        assert!(Trust::new([fingerprint(&alice.1)], []).vouches_for(&path, now));
+
+        // Only while the issuers are valid.
+        let long_ago = now - 365 * 24 * 3600;
+        assert!(!by_root.vouches_for(&path, long_ago));
+        assert!(!Trust::new([], [der(&middle.1)]).vouches_for(&path, long_ago));
 
         // Alice isn't an issuer: Mallory's certificate gets nothing from her.
         let trust_alice = Trust::new([], [der(&alice.1)]);
         let mpath = CertPath::of(&mallory.1, std::slice::from_ref(&alice.1));
         assert_eq!(mpath.fingerprints().len(), 1, "no link through a person");
-        assert!(!trust_alice.vouches_for(&mpath));
+        assert!(!trust_alice.vouches_for(&mpath, now));
         let mpath = CertPath::of(&mallory.1, &[]);
-        assert!(!trust_alice.vouches_for(&mpath));
+        assert!(!trust_alice.vouches_for(&mpath, now));
 
         // A certificate that only claims the root's name isn't vouched for.
         let impostor_root = cert("Company Root", true, None);
         let forged = cert("Bob", false, Some(&impostor_root));
-        assert!(!by_root.vouches_for(&CertPath::of(&forged.1, &[])));
+        assert!(!by_root.vouches_for(&CertPath::of(&forged.1, &[]), now));
+    }
+
+    #[test]
+    fn an_issuer_trusted_as_a_signer_vouches_for_nobody() {
+        // Someone's "Digital ID" that is really an issuer, trusted from
+        // their signature: it is trusted as a signer only.
+        let ca = cert("Sneaky CA", true, None);
+        let victim = cert("Someone Else", false, Some(&ca));
+        let now = jiff::Timestamp::now().as_second();
+        let as_signer = Trust::new([fingerprint(&ca.1)], []);
+        assert!(as_signer.vouches_for(&CertPath::of(&ca.1, &[]), now));
+        let path = CertPath::of(&victim.1, std::slice::from_ref(&ca.1));
+        assert_eq!(path.fingerprints().len(), 2);
+        assert!(!as_signer.vouches_for(&path, now));
+        assert!(!as_signer.vouches_for(&CertPath::of(&victim.1, &[]), now));
+    }
+
+    #[test]
+    fn an_issuer_vouches_only_as_deep_as_it_allows() {
+        let root = cert("Root", true, None);
+        let der = |c: &Certificate| c.to_der().unwrap();
+        // An issuer that may only issue people's IDs, not other issuers.
+        let limited = sub_ca("Limited CA", &root, Some(0));
+        let direct = cert("Direct", false, Some(&limited));
+        let rogue = cert("Rogue CA", true, Some(&limited));
+        let deep = cert("Deep", false, Some(&rogue));
+        let now = jiff::Timestamp::now().as_second();
+
+        let trust = Trust::new([], [der(&limited.1)]);
+        let ok = CertPath::of(&direct.1, &[]);
+        assert!(trust.vouches_for(&ok, now));
+        // Rogue CA is one issuer too many below Limited CA, whether the
+        // signature carries Limited CA or not.
+        let carried = CertPath::of(&deep.1, &[rogue.1.clone(), limited.1.clone()]);
+        assert_eq!(
+            carried.fingerprints().len(),
+            2,
+            "the chain stops at the limit"
+        );
+        assert!(!trust.vouches_for(&carried, now));
+        let open = CertPath::of(&deep.1, std::slice::from_ref(&rogue.1));
+        assert!(!trust.vouches_for(&open, now));
+        // From the root, which sets no limit, the limit still holds below.
+        assert!(!Trust::new([], [der(&root.1)]).vouches_for(&carried, now));
     }
 
     #[test]

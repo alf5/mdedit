@@ -86,15 +86,29 @@ impl AppState {
         if let Some(t) = &*state.trust.borrow() {
             return t.clone();
         }
-        let mut certs: Vec<Vec<u8>> = Vec::new();
+        // Signers: the person's own IDs and those trusted from signatures.
+        // Issuers only as the person added them in Settings.
+        let mut signers = state.prefs.trusted_ids.clone();
+        let mut issuers: Vec<Vec<u8>> = Vec::new();
         if let Some(ids) = Self::ids(cx) {
-            certs.extend(ids.list().into_iter().map(|i| i.certificate));
+            signers.extend(ids.list().into_iter().map(|i| i.signer.fingerprint));
         }
         if let Some(store) = Self::trusted(cx) {
-            certs.extend(store.list().into_iter().map(|c| c.certificate));
+            for c in store.list() {
+                if c.issuer {
+                    issuers.push(c.certificate);
+                } else {
+                    signers.push(c.signer.fingerprint);
+                }
+            }
         }
-        certs.extend(state.unlocked.values().map(|id| id.certificate_der()));
-        let trust = Arc::new(Trust::new(state.prefs.trusted_ids.clone(), certs));
+        signers.extend(
+            state
+                .unlocked
+                .values()
+                .map(|id| id.signer.fingerprint.clone()),
+        );
+        let trust = Arc::new(Trust::new(signers, issuers));
         *state.trust.borrow_mut() = Some(trust.clone());
         trust
     }

@@ -145,7 +145,8 @@ impl IdStore {
 pub struct TrustedCert {
     pub signer: Signer,
     pub certificate: Vec<u8>,
-    /// It is an issuer: it vouches for the Digital IDs it issued.
+    /// It is trusted as an issuer: it vouches for the Digital IDs it
+    /// issued. Only an issuer's certificate added as one is.
     pub issuer: bool,
 }
 
@@ -156,7 +157,9 @@ impl TrustedCert {
 }
 
 /// The certificates the person trusts, kept in mdedit's config folder as
-/// `<fingerprint>.cer`.
+/// `<fingerprint>.cer` when added from a file (an issuer's may vouch for
+/// others), or `<fingerprint>.signer.cer` when trusted from a signature (it
+/// vouches for its own signatures only, whatever it says it may do).
 pub struct TrustStore {
     dir: PathBuf,
 }
@@ -175,6 +178,10 @@ impl TrustStore {
         self.dir.join(format!("{fingerprint}.cer"))
     }
 
+    fn signer_file(&self, fingerprint: &str) -> PathBuf {
+        self.dir.join(format!("{fingerprint}{SIGNER_ONLY}"))
+    }
+
     /// Every trusted certificate, by name.
     pub fn list(&self) -> Vec<TrustedCert> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
@@ -184,9 +191,15 @@ impl TrustStore {
             .filter_map(Result::ok)
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|e| e == "cer"))
-            .filter_map(|p| std::fs::read(&p).ok())
-            .filter_map(describe)
+            .filter_map(|p| {
+                let signer_only = p.to_string_lossy().ends_with(SIGNER_ONLY);
+                describe(std::fs::read(&p).ok()?, !signer_only)
+            })
             .collect();
+        // Issuers first, so one kept both ways is listed as an issuer.
+        out.sort_by_key(|c| !c.issuer);
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|c| seen.insert(c.fingerprint().to_string()));
         out.sort_by(|a, b| {
             a.signer
                 .name
@@ -196,15 +209,32 @@ impl TrustStore {
         out
     }
 
-    /// Trust a certificate: a file's contents (DER or PEM).
+    /// Trust a certificate the person chose: a file's contents (DER or
+    /// PEM). An issuer's vouches for the Digital IDs it issued.
     pub fn add(&self, data: &[u8]) -> Result<TrustedCert, String> {
         let der = crate::pdf::read_certificate(data)
             .ok_or("That file doesn't hold a certificate mdedit can read.")?;
-        let cert = describe(der).ok_or("That file doesn't hold a certificate mdedit can read.")?;
-        create_private_dir(&self.dir)
-            .and_then(|_| write_private(&self.file(cert.fingerprint()), &cert.certificate))
-            .map_err(|e| format!("The certificate couldn't be saved: {e}"))?;
+        let cert =
+            describe(der, true).ok_or("That file doesn't hold a certificate mdedit can read.")?;
+        self.keep(&self.file(cert.fingerprint()), &cert)?;
+        let _ = std::fs::remove_file(self.signer_file(cert.fingerprint()));
         Ok(cert)
+    }
+
+    /// Trust the certificate (DER) of a signature or timestamp: for its
+    /// own signatures only.
+    pub fn add_signer(&self, der: &[u8]) -> Result<TrustedCert, String> {
+        let cert = describe(der.to_vec(), false).ok_or("This certificate can't be read.")?;
+        if !self.file(cert.fingerprint()).exists() {
+            self.keep(&self.signer_file(cert.fingerprint()), &cert)?;
+        }
+        Ok(cert)
+    }
+
+    fn keep(&self, file: &Path, cert: &TrustedCert) -> Result<(), String> {
+        create_private_dir(&self.dir)
+            .and_then(|_| write_private(file, &cert.certificate))
+            .map_err(|e| format!("The certificate couldn't be saved: {e}"))
     }
 
     /// Stop trusting one.
@@ -212,17 +242,23 @@ impl TrustStore {
         if fingerprint.is_empty() || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(());
         }
-        match std::fs::remove_file(self.file(fingerprint)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+        for file in [self.file(fingerprint), self.signer_file(fingerprint)] {
+            match std::fs::remove_file(file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
         }
+        Ok(())
     }
 }
 
-fn describe(der: Vec<u8>) -> Option<TrustedCert> {
+/// How a certificate trusted only as a signer is named.
+const SIGNER_ONLY: &str = ".signer.cer";
+
+fn describe(der: Vec<u8>, may_issue: bool) -> Option<TrustedCert> {
     Some(TrustedCert {
         signer: crate::pdf::describe_certificate(&der)?,
-        issuer: crate::pdf::certificate_is_issuer(&der),
+        issuer: may_issue && crate::pdf::certificate_is_issuer(&der),
         certificate: der,
     })
 }
@@ -346,6 +382,30 @@ mod tests {
         assert_eq!(store.add(&der).unwrap(), kept, "the same again");
         assert_eq!(store.list(), std::slice::from_ref(&kept));
         store.remove(kept.fingerprint()).unwrap();
+        assert!(store.list().is_empty());
+
+        // An issuer's certificate: an issuer when added from a file, a
+        // signer only when trusted from a signature.
+        use der::Encode as _;
+        let ca = crate::pdf::test_cert("Some CA", true, None)
+            .1
+            .to_der()
+            .unwrap();
+        let signer = store.add_signer(&ca).unwrap();
+        assert!(!signer.issuer);
+        assert_eq!(store.list(), std::slice::from_ref(&signer));
+        let issuer = store.add(&ca).unwrap();
+        assert!(issuer.issuer);
+        assert_eq!(store.list(), std::slice::from_ref(&issuer), "listed once");
+        assert!(!store.add_signer(&ca).unwrap().issuer);
+        assert_eq!(
+            store.list(),
+            std::slice::from_ref(&issuer),
+            "still an issuer"
+        );
+        store.remove(issuer.fingerprint()).unwrap();
+        store.add_signer(&ca).unwrap();
+        store.remove(issuer.fingerprint()).unwrap();
         assert!(store.list().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

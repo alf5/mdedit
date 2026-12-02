@@ -36,6 +36,9 @@ mod sign;
 mod signature;
 mod timestamp;
 mod trust;
+/// A key and certificate for tests: an issuer when `ca`.
+#[cfg(test)]
+pub(crate) use trust::tests::cert as test_cert;
 mod write;
 
 pub use annot::{

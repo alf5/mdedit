@@ -162,20 +162,36 @@ pub enum Status {
     Unknown(String),
 }
 
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 impl Signature {
     /// How this signature stands now, given which certificates are trusted.
     pub fn status(&self, trust: &Trust) -> Status {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        self.status_at(trust, now)
+        self.status_at(trust, unix_now())
     }
 
     /// When it was signed, by a timestamp that checks out from a service
     /// that is recognised (seconds since 1970).
     pub fn trusted_time(&self, trust: &Trust) -> Option<i64> {
         let ts = self.timestamp.as_ref()?;
-        (ts.check == Check::Valid && (ts.known || trust.vouches_for(&ts.path))).then_some(ts.at)
+        (ts.check == Check::Valid && (ts.known || trust.vouches_for(&ts.path, ts.at)))
+            .then_some(ts.at)
+    }
+
+    /// Is its signer trusted, or issued by someone trusted, at the trusted
+    /// time it was signed, else at `now`?
+    pub fn vouched_at(&self, trust: &Trust, now: i64) -> bool {
+        let at = self.trusted_time(trust).unwrap_or(now);
+        trust.vouches_for(&self.path, at)
+    }
+
+    /// Likewise, now.
+    pub fn vouched(&self, trust: &Trust) -> bool {
+        self.vouched_at(trust, unix_now())
     }
 
     /// How this signature stands at `now` (seconds since 1970).
@@ -246,7 +262,7 @@ impl Signature {
             }
         }
         Status::Good {
-            trusted: note.is_none() && trust.vouches_for(&self.path),
+            trusted: note.is_none() && self.vouched_at(trust, now),
             changed: l.any(),
             note,
         }

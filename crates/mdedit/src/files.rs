@@ -5,18 +5,28 @@
 //! a folder with a huge `node_modules` costs nothing until someone opens it,
 //! and the list stays virtualized however deep it goes. Not remembered
 //! between launches, in keeping with tabs.
+//!
+//! The folders on show (the root and every expanded one) are watched, and
+//! the list is rebuilt when an entry comes or goes, keeping what was
+//! expanded and selected.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mdedit_core::project::{self, Entry};
+use mdedit_core::tree_watch::TreeWatch;
 
 use crate::actions::OpenFolder;
 
 const ROW_HEIGHT: f32 = 26.;
+/// How long to let a burst of events settle before re-reading: a `git
+/// checkout` or an editor's save is many events, and one refresh is enough.
+const SETTLE: Duration = Duration::from_millis(150);
 
 struct Row {
     entry: Entry,
@@ -36,6 +46,9 @@ pub struct FilesPanel {
     active: Option<PathBuf>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
+    /// `None` in tests, where a watcher thread would race them.
+    watch: Option<TreeWatch>,
+    _refresher: Task<()>,
 }
 
 impl EventEmitter<FilesEvent> for FilesPanel {}
@@ -48,6 +61,21 @@ impl Focusable for FilesPanel {
 
 impl FilesPanel {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let (tx, rx) = async_channel::unbounded::<()>();
+        let watch = (!cfg!(test)).then(|| {
+            TreeWatch::new(move || {
+                let _ = tx.try_send(());
+            })
+        });
+        let refresher = cx.spawn(async move |this, cx| {
+            while rx.recv().await.is_ok() {
+                cx.background_executor().timer(SETTLE).await;
+                while rx.try_recv().is_ok() {}
+                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                    break;
+                }
+            }
+        });
         FilesPanel {
             root: None,
             rows: Vec::new(),
@@ -55,6 +83,8 @@ impl FilesPanel {
             active: None,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
+            watch,
+            _refresher: refresher,
         }
     }
 
@@ -69,7 +99,57 @@ impl FilesPanel {
             Some(root) => Self::read(root, 0),
             None => Vec::new(),
         };
+        self.arm();
         cx.notify();
+    }
+
+    /// Re-read the tree from disk, keeping the same folders expanded and
+    /// the same entry selected wherever they still exist.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let open: HashSet<PathBuf> = self
+            .rows
+            .iter()
+            .filter(|r| r.open)
+            .map(|r| r.entry.path.clone())
+            .collect();
+        let selected = self
+            .selected
+            .and_then(|ix| self.rows.get(ix))
+            .map(|r| r.entry.path.clone());
+        let mut rows = Vec::new();
+        Self::read_open(&root, 0, &open, &mut rows);
+        self.selected =
+            selected.and_then(|p| rows.iter().position(|r| r.entry.path == p));
+        self.rows = rows;
+        self.arm();
+        cx.notify();
+    }
+
+    /// `dir`'s rows, each folder in `open` expanded in place.
+    fn read_open(dir: &Path, depth: usize, open: &HashSet<PathBuf>, out: &mut Vec<Row>) {
+        for mut row in Self::read(dir, depth) {
+            let expand = row.entry.dir && open.contains(&row.entry.path);
+            row.open = expand;
+            let path = row.entry.path.clone();
+            out.push(row);
+            if expand {
+                Self::read_open(&path, depth + 1, open, out);
+            }
+        }
+    }
+
+    /// Watch exactly the folders on show.
+    fn arm(&self) {
+        let Some(watch) = &self.watch else { return };
+        watch.set_dirs(
+            self.root.iter().cloned().chain(
+                self.rows
+                    .iter()
+                    .filter(|r| r.open)
+                    .map(|r| r.entry.path.clone()),
+            ),
+        );
     }
 
     pub fn set_active(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -117,6 +197,7 @@ impl FilesPanel {
             let children = Self::read(&row.entry.path, depth + 1);
             self.rows.splice(ix + 1..ix + 1, children);
         }
+        self.arm();
         cx.notify();
     }
 
@@ -318,5 +399,50 @@ impl Render for FilesPanel {
                     ),
             )
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{AppContext as _, TestAppContext};
+
+    use super::FilesPanel;
+
+    #[gpui_kit::test]
+    fn refresh_keeps_expanded_folders_and_selection(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("mdedit-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes/a.md"), "").unwrap();
+        std::fs::write(root.join("z.md"), "").unwrap();
+
+        let files = cx.new(FilesPanel::new);
+        let names = |cx: &mut TestAppContext| {
+            files.read_with(cx, |f, _| {
+                f.rows
+                    .iter()
+                    .map(|r| format!("{}{}", "  ".repeat(r.depth), r.entry.name))
+                    .collect::<Vec<_>>()
+            })
+        };
+        files.update(cx, |f, cx| {
+            f.set_root(Some(root.clone()), cx);
+            f.toggle(0, cx);
+            f.selected = Some(2);
+        });
+        assert_eq!(names(cx), ["notes", "  a.md", "z.md"]);
+
+        std::fs::write(root.join("notes/b.md"), "").unwrap();
+        std::fs::write(root.join("m.md"), "").unwrap();
+        std::fs::remove_file(root.join("notes/a.md")).unwrap();
+        files.update(cx, |f, cx| f.refresh(cx));
+        assert_eq!(names(cx), ["notes", "  b.md", "m.md", "z.md"]);
+        // Still z.md, now one row further down.
+        assert_eq!(files.read_with(cx, |f, _| f.selected), Some(3));
+
+        std::fs::remove_dir_all(root.join("notes")).unwrap();
+        files.update(cx, |f, cx| f.refresh(cx));
+        assert_eq!(names(cx), ["m.md", "z.md"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

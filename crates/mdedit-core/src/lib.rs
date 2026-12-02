@@ -29,5 +29,6 @@ pub mod spell;
 pub mod syntax;
 pub mod table;
 pub mod themes;
+pub mod tree_watch;
 pub mod watch;
 pub mod wiki;

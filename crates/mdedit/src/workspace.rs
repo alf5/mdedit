@@ -20,7 +20,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mdedit_core::prefs::{Mode, recent_parts};
+use mdedit_core::prefs::{Mode, Prefs, recent_parts};
 use mdedit_core::{os, project, themes};
 
 use crate::actions::*;
@@ -30,7 +30,10 @@ use crate::state::AppState;
 use crate::theme;
 use mdedit_core::watch::{self, Watch};
 
-const SIDEBAR_WIDTH: f32 = 248.;
+/// The sidebar is dragged no narrower than this, and leaves the panes at
+/// least `PANES_MIN`.
+const SIDEBAR_MIN: f32 = 160.;
+const PANES_MIN: f32 = 320.;
 const MAX_PANES: usize = 4;
 
 #[derive(Default)]
@@ -50,6 +53,15 @@ enum SidebarTab {
     Files,
     Outline,
     Backlinks,
+}
+
+/// The sidebar's edge, being dragged. Nothing is drawn under the pointer.
+struct SidebarResize;
+
+impl Render for SidebarResize {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
 }
 
 /// A question about unsaved changes that is waiting for its answer.
@@ -103,6 +115,10 @@ pub struct Workspace {
     files: Entity<FilesPanel>,
     sidebar_open: bool,
     sidebar_tab: SidebarTab,
+    /// As last set by dragging its edge; drawn narrower if the window is.
+    sidebar_width: f32,
+    /// Its edge is being dragged, so the width is saved when it is let go.
+    sidebar_resizing: bool,
     /// A file being opened at a line (a backlink followed): where to put
     /// the caret once its tab is up.
     reveal_pending: Option<(PathBuf, usize)>,
@@ -177,6 +193,7 @@ impl Workspace {
         // changes (network mounts).
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                this.files.update(cx, |f, cx| f.refresh(cx));
                 let watch = this.watch.clone();
                 cx.background_spawn(async move { watch.check_all() })
                     .detach();
@@ -189,7 +206,10 @@ impl Workspace {
                 .unwrap_or(true)
         });
 
-        let sidebar_open = AppState::prefs(cx).sidebar_open;
+        let (sidebar_open, sidebar_width) = {
+            let p = AppState::prefs(cx);
+            (p.sidebar_open, p.sidebar_width.max(SIDEBAR_MIN))
+        };
         let mut this = Workspace {
             focus: cx.focus_handle(),
             panes: vec![Pane::default()],
@@ -199,6 +219,8 @@ impl Workspace {
             // With no folder open, Files has nothing to show; the outline
             // does.
             sidebar_tab: SidebarTab::Outline,
+            sidebar_width,
+            sidebar_resizing: false,
             reveal_pending: None,
             pending: None,
             quit_discarded: HashSet::new(),
@@ -1119,6 +1141,49 @@ impl Workspace {
         let open = self.sidebar_open;
         AppState::update_prefs(cx, |p| p.sidebar_open = open);
         cx.notify();
+    }
+
+    /// The sidebar width the window has room for.
+    fn sidebar_width_in(&self, window: &Window) -> f32 {
+        let room = f32::from(window.viewport_size().width) - PANES_MIN;
+        self.sidebar_width.min(room).max(SIDEBAR_MIN)
+    }
+
+    /// The strip along the sidebar's right edge that drags it wider or
+    /// narrower; a double click puts back the default width.
+    fn render_sidebar_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let line = cx.theme().primary.opacity(0.5);
+        let done = |this: &mut Self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
+            if std::mem::take(&mut this.sidebar_resizing) {
+                let width = this.sidebar_width;
+                AppState::update_prefs(cx, |p| p.sidebar_width = width);
+            }
+        };
+        div()
+            .id("sidebar-resize")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(px(5.))
+            .occlude()
+            .cursor_col_resize()
+            .hover(|s| s.bg(line))
+            .when(self.sidebar_resizing, |d| d.bg(line))
+            .on_drag(SidebarResize, |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| SidebarResize)
+            })
+            .on_mouse_up(MouseButton::Left, cx.listener(done))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(done))
+            .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                if ev.click_count() == 2 {
+                    this.sidebar_width = Prefs::default().sidebar_width;
+                    let width = this.sidebar_width;
+                    AppState::update_prefs(cx, |p| p.sidebar_width = width);
+                    cx.notify();
+                }
+            }))
     }
 
     /// Split the active tab off to the right; once split, move it to the
@@ -2269,6 +2334,7 @@ impl Focusable for Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_window_title(&self.window_title(cx));
+        let sidebar_width = self.sidebar_width_in(window);
         let theme = cx.theme();
         let (bg, fg, sidebar_bg, border, drop_bg) = (
             theme.background,
@@ -2324,10 +2390,21 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .flex()
+                    .when(self.sidebar_resizing, |d| d.cursor_col_resize())
+                    .on_drag_move(cx.listener(
+                        |this, e: &DragMoveEvent<SidebarResize>, _, cx| {
+                            let room = f32::from(e.bounds.size.width) - PANES_MIN;
+                            let width = f32::from(e.event.position.x - e.bounds.left());
+                            this.sidebar_width = width.min(room).max(SIDEBAR_MIN).round();
+                            this.sidebar_resizing = true;
+                            cx.notify();
+                        },
+                    ))
                     .when(self.sidebar_open, |d| {
                         d.child(
                             div()
-                                .w(px(SIDEBAR_WIDTH))
+                                .relative()
+                                .w(px(sidebar_width))
                                 .flex_none()
                                 .h_full()
                                 .bg(sidebar_bg)
@@ -2344,7 +2421,8 @@ impl Render for Workspace {
                                     SidebarTab::Backlinks => {
                                         self.render_backlinks(cx).into_any_element()
                                     }
-                                })),
+                                }))
+                                .child(self.render_sidebar_handle(cx)),
                         )
                     })
                     .child(

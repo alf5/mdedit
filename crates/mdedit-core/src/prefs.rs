@@ -114,7 +114,7 @@ impl Default for Prefs {
             reading_width: Some(760.0),
             font_size: 16.0,
             sidebar_open: true,
-            sidebar_width: 240.0,
+            sidebar_width: 248.0,
             remote_images: false,
             spell_check: false,
             grammar: false,

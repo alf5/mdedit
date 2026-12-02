@@ -1,7 +1,14 @@
 //! Fetching for checking signatures: revocation answers and issuers'
 //! certificates, only when the person asks (or has asked for it on
 //! opening). What is sent names a certificate, nothing of the document.
+//!
+//! The addresses come from certificates in the document, which anyone can
+//! write, so only addresses on the public internet are asked: never this
+//! computer or the local network (a router's settings page, say). The
+//! address checked is the one connected to, and redirects aren't followed,
+//! so neither a second lookup nor a redirect can lead somewhere else.
 
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
 use std::time::Duration;
 
 use mdedit_core::pdf::Request;
@@ -19,27 +26,111 @@ pub fn host(url: &str) -> &str {
     rest.split(['/', '?', '#']).next().unwrap_or(rest)
 }
 
+/// Is `ip` on the public internet: not this computer, a private or
+/// link-local network, or a range set aside?
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (18..20).contains(&b)))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+                || (first == 0x2001 && v6.segments()[1] == 0x0db8))
+        }
+    }
+}
+
+/// Where `url` (http) points: its authority, path and the addresses its
+/// host has. Refused when the authority holds anything but a host and port.
+fn resolve(url: &str) -> Result<(&str, &str, Vec<SocketAddr>), String> {
+    let rest = url.strip_prefix("http://").unwrap_or(url);
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    let bad = || format!("{authority} isn't an address that can be asked");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(bad());
+    }
+    let (name, port) = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let (ip, after) = v6.split_once(']').ok_or_else(bad)?;
+            (ip, after.strip_prefix(':'))
+        }
+        None => match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        },
+    };
+    let port: u16 = match port {
+        Some(p) => p.parse().map_err(|_| bad())?,
+        None => 80,
+    };
+    let addrs: Vec<SocketAddr> = (name, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("couldn't find {name} ({e})"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("couldn't find {name}"));
+    }
+    Ok((authority, path, addrs))
+}
+
 /// Fetch what `request` asks for: the answer's body, or why there is none.
 pub fn fetch(request: &Request) -> Result<Vec<u8>, String> {
+    fetch_from(request, false)
+}
+
+/// [`fetch`], or with `local` also from this computer (for tests).
+fn fetch_from(request: &Request, local: bool) -> Result<Vec<u8>, String> {
     let url = request.url();
     let host = host(url);
     if !url.starts_with("http://") {
         return Err(format!("{host} needs a secure connection"));
     }
+    let (authority, path, addrs) = resolve(url)?;
+    if !local && addrs.iter().any(|a| !is_public(a.ip())) {
+        return Err(format!(
+            "{host} is on this computer or a private network, so it wasn't asked"
+        ));
+    }
+    // Connect to the address just checked, naming the host as asked.
+    let target = format!("http://{}{path}", addrs[0]);
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
         .http_status_as_error(false)
+        .max_redirects(0)
         .build()
         .into();
     let (reply, limit) = match request {
-        Request::Get(url) => (agent.get(url).call(), MAX_LIST),
+        Request::Get(_) => (
+            agent.get(&target).header("Host", authority).call(),
+            MAX_LIST,
+        ),
         Request::Post {
-            url,
-            content_type,
-            body,
+            content_type, body, ..
         } => (
             agent
-                .post(url)
+                .post(&target)
+                .header("Host", authority)
                 .header("Content-Type", *content_type)
                 .send(&body[..]),
             MAX_ANSWER,
@@ -66,17 +157,57 @@ mod tests {
     #[test]
     fn answers_and_failures() {
         let ok = server(200, b"answer".to_vec());
-        assert_eq!(fetch(&Request::Get(ok.clone())).unwrap(), b"answer");
+        assert_eq!(
+            fetch_from(&Request::Get(ok.clone()), true).unwrap(),
+            b"answer"
+        );
         let post = Request::Post {
-            url: ok,
+            url: ok.clone(),
             content_type: "application/ocsp-request",
             body: vec![1, 2, 3],
         };
-        assert_eq!(fetch(&post).unwrap(), b"answer");
-        let refused = fetch(&Request::Get(server(404, Vec::new()))).unwrap_err();
+        assert_eq!(fetch_from(&post, true).unwrap(), b"answer");
+        let refused = fetch_from(&Request::Get(server(404, Vec::new())), true).unwrap_err();
         assert!(refused.ends_with("answered 404"), "{refused}");
+        // Redirects aren't followed: they could lead anywhere.
+        let moved = fetch_from(&Request::Get(server(302, Vec::new())), true).unwrap_err();
+        assert!(moved.ends_with("answered 302"), "{moved}");
+        // A certificate naming this computer isn't asked about.
+        let here = fetch(&Request::Get(ok)).unwrap_err();
+        assert!(here.contains("private network"), "{here}");
+        for odd in [
+            "http://user@example.org/",
+            "http://example.org:x/",
+            "http://",
+        ] {
+            assert!(fetch(&Request::Get(odd.into())).is_err(), "{odd}");
+        }
         let secure = fetch(&Request::Get("https://ocsp.example/".into())).unwrap_err();
         assert_eq!(secure, "ocsp.example needs a secure connection");
+    }
+
+    #[test]
+    fn only_public_addresses() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:192.168.1.1",
+            "2001:db8::1",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "192.229.211.108", "2606:4700::1111"] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
     }
 
     /// Asks real issuers about real certificates: each PEM file named in

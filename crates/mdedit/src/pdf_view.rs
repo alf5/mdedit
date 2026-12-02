@@ -1486,9 +1486,11 @@ impl Render for PdfView {
                                 .h(px(layout.height))
                                 .on_scroll(cx.listener(Self::wheel))
                                 .children(pages),
-                        )
-                        .scrollbar(&self.scroll, ScrollbarAxis::Both),
+                        ),
                 )
+                // On the frame around the scroll area, not the area itself:
+                // a scrollbar inside it would be moved by its own scrolling.
+                .scrollbar(&self.scroll, ScrollbarAxis::Both)
                 .when_some(find, |d, bar| {
                     d.child(div().absolute().top(px(12.)).right(px(28.)).child(bar))
                 }),
@@ -1823,6 +1825,29 @@ pub(crate) mod tests {
                 v.scroll_y()
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn the_scrollbars_stay_at_the_edges_when_scrolled_sideways(cx: &mut TestAppContext) {
+        let (h, view) = open(cx, sample_pdf());
+        for _ in 0..4 {
+            keys(cx, h, "ctrl-=");
+        }
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                let wide = v.layout().unwrap().width;
+                assert!(wide > f32::from(v.viewport.width) + 100., "{wide}");
+                v.scroll_to(200., 300., cx);
+            })
+        });
+        frames(cx, h);
+        let viewport = view.read_with(cx, |v, _| v.scroll.bounds());
+        assert!(f32::from(view.read_with(cx, |v, _| v.scroll.offset().x)) < -100.);
+        let mut vcx = gpui_kit::VisualTestContext::from_window(h, cx);
+        let bars = vcx
+            .debug_bounds("scrollbar-overlay")
+            .expect("the scrollbars are drawn");
+        assert_eq!(bars, viewport);
     }
 
     #[gpui_kit::test]

@@ -64,15 +64,26 @@ fn literal_end(data: &[u8], mut i: usize) -> Option<usize> {
     None
 }
 
+/// How deeply arrays and dictionaries may nest. Real files use a handful;
+/// a hostile one could nest until the stack runs out.
+const MAX_DEPTH: u32 = 64;
+
 /// The end of the single value starting at `i` (no leading whitespace).
 /// `n g R` counts as one value.
 fn value_end(data: &[u8], i: usize) -> Option<usize> {
+    value_end_at(data, i, 0)
+}
+
+fn value_end_at(data: &[u8], i: usize, depth: u32) -> Option<usize> {
     let b = *data.get(i)?;
+    if depth > MAX_DEPTH {
+        return None;
+    }
     match b {
         b'(' => literal_end(data, i),
-        b'<' if data.get(i + 1) == Some(&b'<') => container_end(data, i + 2, b">>"),
+        b'<' if data.get(i + 1) == Some(&b'<') => container_end(data, i + 2, b">>", depth + 1),
         b'<' => data[i..].iter().position(|&c| c == b'>').map(|p| i + p + 1),
-        b'[' => container_end(data, i + 1, b"]"),
+        b'[' => container_end(data, i + 1, b"]", depth + 1),
         b'/' => Some(regular_end(data, i + 1)),
         _ => {
             let end = regular_end(data, i);
@@ -97,13 +108,13 @@ fn value_end(data: &[u8], i: usize) -> Option<usize> {
 }
 
 /// Skip values from `i` until `close` (`>>` or `]`); the index after it.
-fn container_end(data: &[u8], mut i: usize, close: &[u8]) -> Option<usize> {
+fn container_end(data: &[u8], mut i: usize, close: &[u8], depth: u32) -> Option<usize> {
     loop {
         i = skip_space(data, i);
-        if data[i..].starts_with(close) {
+        if data.get(i..)?.starts_with(close) {
             return Some(i + close.len());
         }
-        i = value_end(data, i)?;
+        i = value_end_at(data, i, depth)?;
     }
 }
 
@@ -186,13 +197,18 @@ pub(crate) fn read_tail(bytes: &[u8]) -> Option<Tail> {
         .ok()?
         .parse()
         .ok()?;
+    // The offset comes from the file: it may point anywhere.
+    if prev >= bytes.len() {
+        return None;
+    }
     let start = skip_space(bytes, prev);
-    let (stream, dict_at) = if bytes.get(start..start + 4) == Some(b"xref") {
-        let t = start + find_first(&bytes[start..], b"trailer")?;
+    let rest = bytes.get(start..)?;
+    let (stream, dict_at) = if rest.starts_with(b"xref") {
+        let t = start + find_first(rest, b"trailer")?;
         (false, skip_space(bytes, t + 7))
     } else {
         // `n g obj << ... >> stream`
-        let obj = start + find_first(&bytes[start..bytes.len().min(start + 64)], b"obj")?;
+        let obj = start + find_first(&rest[..rest.len().min(64)], b"obj")?;
         (true, skip_space(bytes, obj + 3))
     };
     let end = value_end(bytes, dict_at)?;
@@ -429,6 +445,27 @@ mod tests {
         assert_eq!(parse_ref(b"5 0"), None);
         assert_eq!(array_items(b"[]").unwrap().len(), 0);
         assert_eq!(array_items(b"[1 2 R 3]").unwrap(), [&b"1 2 R"[..], b"3"]);
+    }
+
+    #[test]
+    fn a_hostile_file_is_refused_not_crashed_on() {
+        // An offset past the end, or one too large to add to.
+        assert_eq!(read_tail(b"%PDF-1.7\nstartxref\n999999\n%%EOF"), None);
+        let huge = format!("%PDF-1.7\nstartxref\n{}\n%%EOF", usize::MAX);
+        assert_eq!(read_tail(huge.as_bytes()), None);
+        // Nesting far past anything real.
+        let deep = "[".repeat(1_000_000);
+        assert_eq!(array_items(deep.as_bytes()), None);
+        let deep = format!("<< /A {} >>", "<<".repeat(1_000_000));
+        assert_eq!(dict_entries(deep.as_bytes()), None);
+        let deep = format!(
+            "%PDF-1.7\nxref\ntrailer\n<< /Size 1 /Root {} >>\nstartxref\n9\n%%EOF",
+            "[".repeat(1_000_000)
+        );
+        assert_eq!(read_tail(deep.as_bytes()), None);
+        // Unclosed, at every level.
+        assert_eq!(array_items(b"[1 [2"), None);
+        assert_eq!(dict_entries(b"<< /A [1"), None);
     }
 
     #[test]

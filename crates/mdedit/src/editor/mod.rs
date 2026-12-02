@@ -22,7 +22,7 @@ pub mod style;
 pub(crate) mod table;
 pub(crate) mod widgets;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -34,6 +34,7 @@ use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::*;
 use mdedit_core::buffer::{self, Change, Edit, Selection};
 use mdedit_core::display::{self, DisplayLine, Gutter, Reveal, Role, Row, RowWidget};
+use mdedit_core::format::{self, Inline};
 use mdedit_core::history::{History, Kind};
 use mdedit_core::prefs::Mode;
 use mdedit_core::syntax::{self, LineKind, Syntax, WidgetKind};
@@ -347,6 +348,9 @@ pub struct MarkdownEditor {
     spell_task: Option<Task<()>>,
     ignored_words: std::collections::HashSet<String>,
     version: u64,
+    /// What the selection toolbar offers, worked out once per selection
+    /// and text rather than on every frame.
+    toolbar_cache: RefCell<Option<(u64, Selection, Option<format::Toolbar>)>>,
     preview_wait: Option<(String, Task<()>)>,
     max_scroll: Pixels,
     /// Drawn diagrams and formulas, by source and look.
@@ -452,6 +456,7 @@ impl MarkdownEditor {
             spell_task: None,
             ignored_words: std::collections::HashSet::new(),
             version: 0,
+            toolbar_cache: RefCell::new(None),
             preview_wait: None,
             max_scroll: px(0.),
             pictures: HashMap::new(),
@@ -2425,25 +2430,56 @@ impl MarkdownEditor {
         !inline || !(cell.start <= self.sel.start() && self.sel.end() <= cell.end)
     }
 
-    fn inline(&mut self, marker: &str, cx: &mut Context<Self>) {
+    /// What the toolbar over the selection offers; `None` for no toolbar.
+    pub(crate) fn toolbar_state(&self) -> Option<format::Toolbar> {
+        if let Some((v, sel, state)) = *self.toolbar_cache.borrow()
+            && v == self.version
+            && sel == self.sel
+        {
+            return state;
+        }
+        // In a table, formatting is for within one cell.
+        let state = if self.sel.is_empty() || self.blocked_in_table(true) {
+            None
+        } else {
+            format::toolbar(&self.text, &self.syntax, self.sel)
+        };
+        *self.toolbar_cache.borrow_mut() = Some((self.version, self.sel, state));
+        state
+    }
+
+    /// Bold, italic, strikethrough, code. With a selection, the format
+    /// comes off if all of it has it already (as the lit toolbar button
+    /// says), else goes on all of it; nothing happens where formatting
+    /// would only type markup into code or a formula. With just a caret,
+    /// the plain marker pair.
+    fn inline(&mut self, kind: Inline, marker: &str, cx: &mut Context<Self>) {
         if self.blocked_in_table(true) {
             return;
         }
-        let c = edit::toggle_inline(&self.text, self.sel, marker);
-        self.apply(c, Kind::Other, cx);
+        if self.sel.is_empty() {
+            let c = edit::toggle_inline(&self.text, self.sel, marker);
+            return self.apply(c, Kind::Other, cx);
+        }
+        if self.rich() && self.toolbar_state().is_none() {
+            return;
+        }
+        if let Some(c) = format::toggle(&self.text, &self.syntax, self.sel, kind) {
+            self.apply(c, Kind::Other, cx);
+        }
     }
 
     fn bold(&mut self, _: &Bold, _: &mut Window, cx: &mut Context<Self>) {
-        self.inline("**", cx);
+        self.inline(Inline::Bold, "**", cx);
     }
     fn italic(&mut self, _: &Italic, _: &mut Window, cx: &mut Context<Self>) {
-        self.inline("*", cx);
+        self.inline(Inline::Italic, "*", cx);
     }
     fn strike(&mut self, _: &Strikethrough, _: &mut Window, cx: &mut Context<Self>) {
-        self.inline("~~", cx);
+        self.inline(Inline::Strike, "~~", cx);
     }
     fn code(&mut self, _: &InlineCode, _: &mut Window, cx: &mut Context<Self>) {
-        self.inline("`", cx);
+        self.inline(Inline::Code, "`", cx);
     }
 
     fn heading(&mut self, a: &Heading, _: &mut Window, cx: &mut Context<Self>) {
@@ -2512,8 +2548,14 @@ impl MarkdownEditor {
 
     /// Ctrl/Cmd+K: a link around the selection. The URL comes from the
     /// clipboard when it holds one, so copy-then-link is two keystrokes;
-    /// otherwise the caret lands in the `()` to type it.
+    /// otherwise the caret lands in the `()` to type it. A selection that
+    /// is all link already loses the link instead, keeping its text.
     fn link(&mut self, _: &InsertLink, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.sel.is_empty()
+            && let Some(c) = format::toggle(&self.text, &self.syntax, self.sel, Inline::Link)
+        {
+            return self.apply(c, Kind::Other, cx);
+        }
         let clip = cx
             .read_from_clipboard()
             .and_then(|i| i.text())
@@ -2880,8 +2922,12 @@ impl MarkdownEditor {
         self.set_selection(sel, cx);
     }
 
-    pub(crate) fn mouse_up(&mut self) {
-        self.selecting = None;
+    /// The button let go. Ending a drag has to redraw: the selection
+    /// toolbar waits for it, and nothing else may come along to show it.
+    pub(crate) fn mouse_up(&mut self, cx: &mut Context<Self>) {
+        if self.selecting.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub(crate) fn is_selecting(&self) -> bool {

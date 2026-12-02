@@ -2391,15 +2391,15 @@ impl Render for Workspace {
                     .min_h_0()
                     .flex()
                     .when(self.sidebar_resizing, |d| d.cursor_col_resize())
-                    .on_drag_move(cx.listener(
-                        |this, e: &DragMoveEvent<SidebarResize>, _, cx| {
+                    .on_drag_move(
+                        cx.listener(|this, e: &DragMoveEvent<SidebarResize>, _, cx| {
                             let room = f32::from(e.bounds.size.width) - PANES_MIN;
                             let width = f32::from(e.event.position.x - e.bounds.left());
                             this.sidebar_width = width.min(room).max(SIDEBAR_MIN).round();
                             this.sidebar_resizing = true;
                             cx.notify();
-                        },
-                    ))
+                        }),
+                    )
                     .when(self.sidebar_open, |d| {
                         d.child(
                             div()

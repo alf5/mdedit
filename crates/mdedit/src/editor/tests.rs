@@ -1329,3 +1329,133 @@ fn a_code_block_keeps_its_colours_when_text_above_it_changes(cx: &mut TestAppCon
     let (body, first) = spans(cx);
     assert_eq!(first, body, "the colours moved with the block");
 }
+
+fn selected(cx: &mut TestAppContext, ed: &Entity<MarkdownEditor>) -> String {
+    ed.read_with(cx, |e, _| e.text()[e.selection().range()].to_string())
+}
+
+fn select(cx: &mut TestAppContext, ed: &Entity<MarkdownEditor>, what: &str) {
+    let at = text(cx, ed).find(what).expect("the text to select");
+    ed.update(cx, |e, cx| {
+        e.set_selection(Selection::new(at, at + what.len()), cx)
+    });
+}
+
+#[gpui_kit::test]
+fn letting_go_of_a_drag_shows_the_toolbar(cx: &mut TestAppContext) {
+    use gpui_kit::MouseButton::Left;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for doc in [
+        "plain one two",
+        "- item one two",
+        "| a | b |\n|---|---|\n| one two | x |",
+    ] {
+        let (h, ed) = open(cx, doc, Mode::Rendered);
+        cx.update_window(h, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let at = doc.find("one").unwrap();
+        let (a, b) = ed.read_with(cx, |e, _| {
+            let (p, lh) = e.screen_point(at).unwrap();
+            let (q, _) = e.screen_point(at + 3).unwrap();
+            let mid = gpui_kit::point(px(0.), lh / 2.);
+            (p + mid, q + mid)
+        });
+        cx.update_window(h, |_, window, cx| {
+            window.pointer_move(a, None, cx);
+            window.pointer_down(a, Left, cx);
+            window.render_frame(cx);
+            window.pointer_move(b, Some(Left), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let redraws = Arc::new(AtomicUsize::new(0));
+        let count = redraws.clone();
+        let _watch = cx.update(|cx| {
+            cx.observe(&ed, move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        cx.update_window(h, |_, window, cx| window.pointer_up(b, Left, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(selected(cx, &ed), "one", "{doc}");
+        assert!(
+            redraws.load(Ordering::SeqCst) > 0,
+            "{doc}: no redraw on release"
+        );
+        let shown = cx
+            .update_window(h, |_, window, cx| {
+                ed.update(cx, |e, cx| e.render_overlays(window, cx).is_some())
+            })
+            .unwrap();
+        assert!(shown, "{doc}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_toolbar_offers_what_fits_the_selection(cx: &mut TestAppContext) {
+    let state = |cx: &mut TestAppContext, doc: &str, what: &str| {
+        let (_, ed) = open(cx, doc, Mode::Rendered);
+        select(cx, &ed, what);
+        ed.read_with(cx, |e, _| e.toolbar_state())
+    };
+    let full = state(cx, "Some **bold** words", "bold").unwrap();
+    assert!(full.active.bold && full.headings && full.blocks);
+    let item = state(cx, "- an *item*", "item").unwrap();
+    assert!(item.active.italic && !item.headings && !item.blocks);
+    let cell = state(cx, "| a | b |\n|---|---|\n| one two | x |", "one").unwrap();
+    assert!(!cell.headings && !cell.blocks);
+    // Across cells, nothing applies.
+    assert!(state(cx, "| a | b |\n|---|---|\n| one two | x |", "two | x").is_none());
+    assert!(state(cx, "```\nlet x = 1;\n```", "let").is_none());
+    // Source mode has no toolbar, whatever the selection.
+    let (h, ed) = open(cx, "Some words", Mode::Source);
+    select(cx, &ed, "words");
+    let shown = cx
+        .update_window(h, |_, window, cx| {
+            ed.update(cx, |e, cx| e.render_overlays(window, cx).is_some())
+        })
+        .unwrap();
+    assert!(!shown);
+}
+
+#[gpui_kit::test]
+fn a_lit_button_takes_its_format_off(cx: &mut TestAppContext) {
+    let (h, ed) = open(cx, "**one two three**", Mode::Rendered);
+    select(cx, &ed, "two");
+    keys(cx, h, &["ctrl-b"]);
+    assert_eq!(text(cx, &ed), "**one** two **three**");
+    assert_eq!(selected(cx, &ed), "two");
+    keys(cx, h, &["ctrl-b"]);
+    assert_eq!(selected(cx, &ed), "two");
+    assert!(ed.read_with(cx, |e, _| e.toolbar_state().unwrap().active.bold));
+
+    let (h, ed) = open(cx, "see [the site](http://example.com) now", Mode::Rendered);
+    select(cx, &ed, "site");
+    keys(cx, h, &["ctrl-k"]);
+    assert_eq!(text(cx, &ed), "see the site now");
+
+    // In a code block the shortcut types nothing.
+    let (h, ed) = open(cx, "```\nlet x = 1;\n```", Mode::Rendered);
+    select(cx, &ed, "let");
+    keys(cx, h, &["ctrl-b"]);
+    assert_eq!(text(cx, &ed), "```\nlet x = 1;\n```");
+}
+
+#[gpui_kit::test]
+fn clicking_near_the_top_does_not_scroll_above_it(cx: &mut TestAppContext) {
+    let (h, ed) = open(cx, "plain one two\n\nmore", Mode::Rendered);
+    let at = ed.read_with(cx, |e, _| {
+        let (p, lh) = e.screen_point(6).unwrap();
+        p + gpui_kit::point(px(0.), lh / 2.)
+    });
+    cx.update_window(h, |_, window, cx| {
+        window.pointer_down(at, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(at, gpui_kit::MouseButton::Left, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(ed.read_with(cx, |e, _| e.scroll_y), px(0.));
+    assert_eq!(head(cx, &ed), 6);
+}

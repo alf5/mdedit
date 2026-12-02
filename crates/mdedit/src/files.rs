@@ -106,7 +106,9 @@ impl FilesPanel {
     /// Re-read the tree from disk, keeping the same folders expanded and
     /// the same entry selected wherever they still exist.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.root.clone() else { return };
+        let Some(root) = self.root.clone() else {
+            return;
+        };
         let open: HashSet<PathBuf> = self
             .rows
             .iter()
@@ -119,8 +121,7 @@ impl FilesPanel {
             .map(|r| r.entry.path.clone());
         let mut rows = Vec::new();
         Self::read_open(&root, 0, &open, &mut rows);
-        self.selected =
-            selected.and_then(|p| rows.iter().position(|r| r.entry.path == p));
+        self.selected = selected.and_then(|p| rows.iter().position(|r| r.entry.path == p));
         self.rows = rows;
         self.arm();
         cx.notify();

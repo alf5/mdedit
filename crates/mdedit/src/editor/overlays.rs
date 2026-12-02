@@ -407,15 +407,23 @@ impl MarkdownEditor {
         None
     }
 
+    /// The formatting toolbar over a selection. Its buttons light up for
+    /// the formats the whole selection already has, and only those that
+    /// make sense where the selection is are shown: headings for plain
+    /// paragraphs and headings, quote and list for plain paragraphs, and
+    /// within inline code just the code button.
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = self.toolbar_state()?;
         let (start, _) = self.screen_point(self.sel.start())?;
         let (end, lh) = self.screen_point(self.sel.end())?;
         let theme = cx.theme();
-        let (bg, border, fg, hover) = (
+        let (bg, border, fg, hover, on_bg, on_fg) = (
             theme.popover,
             theme.border,
             theme.popover_foreground,
             theme.accent,
+            theme.primary.opacity(0.16),
+            theme.primary,
         );
         let top = self.geometry.bounds.top();
         // Above the selection, or below it when there's no room.
@@ -429,6 +437,7 @@ impl MarkdownEditor {
                            label: &'static str,
                            tip: &'static str,
                            action: Box<dyn Action>,
+                           lit: bool,
                            style: fn(Div) -> Div| {
             let focus = focus.clone();
             let shortcut = action.boxed_clone();
@@ -438,7 +447,8 @@ impl MarkdownEditor {
                     .py(px(3.))
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
+                    .when(lit, |d| d.bg(on_bg).text_color(on_fg))
+                    .when(!lit, |d| d.hover(move |s| s.bg(hover)))
                     .child(label),
             )
             .id(id)
@@ -454,90 +464,119 @@ impl MarkdownEditor {
             })
         };
         let sep = || div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(border);
+        let on = state.active;
+        let code = button(
+            "tb-code",
+            "</>",
+            "Inline Code",
+            Box::new(InlineCode),
+            on.code,
+            |d| d.text_xs(),
+        );
+        let mut bar = div()
+            .occlude()
+            .flex()
+            .items_center()
+            .gap(px(1.))
+            .p(px(3.))
+            .rounded(px(8.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .shadow_md()
+            .text_sm()
+            .text_color(fg);
+        if state.code_only {
+            bar = bar.child(code);
+        } else {
+            bar = bar
+                .child(button(
+                    "tb-bold",
+                    "B",
+                    "Bold",
+                    Box::new(Bold),
+                    on.bold,
+                    |d| d.font_weight(FontWeight::BOLD),
+                ))
+                .child(button(
+                    "tb-italic",
+                    "I",
+                    "Italic",
+                    Box::new(Italic),
+                    on.italic,
+                    |d| d.italic(),
+                ))
+                .child(button(
+                    "tb-strike",
+                    "S",
+                    "Strikethrough",
+                    Box::new(Strikethrough),
+                    on.strike,
+                    |d| d.line_through(),
+                ))
+                .child(code)
+                .child(button(
+                    "tb-link",
+                    "Link",
+                    if on.link { "Remove Link" } else { "Link" },
+                    Box::new(InsertLink),
+                    on.link,
+                    |d| d,
+                ));
+        }
+        if state.headings {
+            let level = state.level;
+            bar = bar
+                .child(sep())
+                .child(button(
+                    "tb-h1",
+                    "H1",
+                    "Heading 1",
+                    Box::new(Heading { level: 1 }),
+                    level == Some(1),
+                    |d| d.font_weight(FontWeight::SEMIBOLD),
+                ))
+                .child(button(
+                    "tb-h2",
+                    "H2",
+                    "Heading 2",
+                    Box::new(Heading { level: 2 }),
+                    level == Some(2),
+                    |d| d.font_weight(FontWeight::SEMIBOLD),
+                ))
+                .child(button(
+                    "tb-h3",
+                    "H3",
+                    "Heading 3",
+                    Box::new(Heading { level: 3 }),
+                    level == Some(3),
+                    |d| d.font_weight(FontWeight::SEMIBOLD),
+                ));
+        }
+        if state.blocks {
+            bar = bar
+                .child(sep())
+                .child(button(
+                    "tb-quote",
+                    "Quote",
+                    "Quote",
+                    Box::new(Blockquote),
+                    false,
+                    |d| d,
+                ))
+                .child(button(
+                    "tb-list",
+                    "List",
+                    "Bullet List",
+                    Box::new(BulletList),
+                    false,
+                    |d| d,
+                ));
+        }
         Some(
-            deferred(
-                anchored().position(pos).child(
-                    div()
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .gap(px(1.))
-                        .p(px(3.))
-                        .rounded(px(8.))
-                        .bg(bg)
-                        .border_1()
-                        .border_color(border)
-                        .shadow_md()
-                        .text_sm()
-                        .text_color(fg)
-                        .child(button("tb-bold", "B", "Bold", Box::new(Bold), |d| {
-                            d.font_weight(FontWeight::BOLD)
-                        }))
-                        .child(button("tb-italic", "I", "Italic", Box::new(Italic), |d| {
-                            d.italic()
-                        }))
-                        .child(button(
-                            "tb-strike",
-                            "S",
-                            "Strikethrough",
-                            Box::new(Strikethrough),
-                            |d| d.line_through(),
-                        ))
-                        .child(button(
-                            "tb-code",
-                            "</>",
-                            "Inline Code",
-                            Box::new(InlineCode),
-                            |d| d.text_xs(),
-                        ))
-                        .child(button(
-                            "tb-link",
-                            "Link",
-                            "Link",
-                            Box::new(InsertLink),
-                            |d| d,
-                        ))
-                        .child(sep())
-                        .child(button(
-                            "tb-h1",
-                            "H1",
-                            "Heading 1",
-                            Box::new(Heading { level: 1 }),
-                            |d| d.font_weight(FontWeight::SEMIBOLD),
-                        ))
-                        .child(button(
-                            "tb-h2",
-                            "H2",
-                            "Heading 2",
-                            Box::new(Heading { level: 2 }),
-                            |d| d.font_weight(FontWeight::SEMIBOLD),
-                        ))
-                        .child(button(
-                            "tb-h3",
-                            "H3",
-                            "Heading 3",
-                            Box::new(Heading { level: 3 }),
-                            |d| d.font_weight(FontWeight::SEMIBOLD),
-                        ))
-                        .child(sep())
-                        .child(button(
-                            "tb-quote",
-                            "Quote",
-                            "Quote",
-                            Box::new(Blockquote),
-                            |d| d,
-                        ))
-                        .child(button(
-                            "tb-list",
-                            "List",
-                            "Bullet List",
-                            Box::new(BulletList),
-                            |d| d,
-                        )),
-                ),
-            )
-            .with_priority(1)
-            .into_any_element(),
+            deferred(anchored().position(pos).child(bar))
+                .with_priority(1)
+                .into_any_element(),
         )
     }
 

@@ -14,6 +14,7 @@ pub mod edit;
 pub mod export;
 pub mod find;
 pub mod fold;
+pub mod format;
 pub mod hex;
 pub mod history;
 pub mod html_import;

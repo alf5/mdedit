@@ -247,7 +247,9 @@ impl MarkdownEditor {
             if std::mem::take(&mut self.scroll_to_top) {
                 self.scroll_y = max(caret_top - margin, px(0.));
             } else if caret_top < self.scroll_y + margin {
-                self.scroll_y = caret_top - margin;
+                // Not above the top: near the start of a document that
+                // would push the text down into empty space.
+                self.scroll_y = max(caret_top - margin, px(0.));
             } else if caret_bottom > self.scroll_y + view_h - margin {
                 self.scroll_y = caret_bottom - view_h + margin;
             }
@@ -1002,7 +1004,7 @@ impl Element for EditorElement {
                     if e.pressed_button == Some(MouseButton::Left) {
                         editor.update(cx, |ed, cx| ed.mouse_drag(e.position, cx));
                     } else {
-                        editor.update(cx, |ed, _| ed.mouse_up());
+                        editor.update(cx, |ed, cx| ed.mouse_up(cx));
                     }
                 } else {
                     // Hovering a table shows its controls; a press on one
@@ -1018,7 +1020,7 @@ impl Element for EditorElement {
             window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                 if phase.bubble() {
                     editor.update(cx, |ed, cx| {
-                        ed.mouse_up();
+                        ed.mouse_up(cx);
                         ed.table_release(cx);
                     });
                 }

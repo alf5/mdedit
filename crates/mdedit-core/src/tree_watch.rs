@@ -60,14 +60,15 @@ impl TreeWatch {
         let mut inner = self.inner.lock().unwrap();
         if inner.watcher.is_none() {
             let on_change = self.on_change.clone();
-            inner.watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-                if let Ok(event) = res
-                    && changes_listing(&event.kind)
-                {
-                    on_change();
-                }
-            })
-            .ok();
+            inner.watcher =
+                notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                    if let Ok(event) = res
+                        && changes_listing(&event.kind)
+                    {
+                        on_change();
+                    }
+                })
+                .ok();
         }
         let old = std::mem::take(&mut inner.dirs);
         if let Some(watcher) = inner.watcher.as_mut() {

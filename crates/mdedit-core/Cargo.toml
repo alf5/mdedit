@@ -29,6 +29,15 @@ d2-render = { version = "0.1", default-features = false, features = ["native"] }
 exmex = "0.21"
 # Reading and drawing PDFs for the viewer; pure Rust.
 hayro = "0.9"
+# Reading and checking PDF signatures (CMS / X.509), all pure Rust.
+cms = "0.2"
+x509-cert = "0.2"
+der = { version = "0.7", features = ["alloc", "oid"] }
+rsa = { version = "0.9", features = ["sha2"] }
+p256 = { version = "0.13", features = ["ecdsa"] }
+p384 = { version = "0.13", features = ["ecdsa"] }
+sha1 = { version = "0.10", features = ["oid"] }
+sha2 = { version = "0.10", features = ["oid"] }
 
 [dev-dependencies]
 # Builds the small PDFs the viewer's tests read.

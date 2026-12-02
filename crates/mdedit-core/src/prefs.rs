@@ -104,6 +104,9 @@ pub struct Prefs {
     /// The signature drawn for signing PDFs, kept to sign with again: its
     /// strokes, fitted to a box one unit high.
     pub signature: Option<Vec<Vec<[f32; 2]>>>,
+    /// Digital IDs trusted to be who they say: SHA-256 fingerprints of
+    /// their certificates, lowercase hex.
+    pub trusted_ids: Vec<String>,
 }
 
 impl Default for Prefs {
@@ -125,6 +128,7 @@ impl Default for Prefs {
             line_numbers: false,
             line_spacing: 1.0,
             signature: None,
+            trusted_ids: Vec::new(),
         }
     }
 }

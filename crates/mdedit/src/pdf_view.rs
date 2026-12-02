@@ -33,8 +33,10 @@ use crate::actions::{
 use crate::theme::UI_FONT;
 
 mod annotate;
+mod signed;
 #[cfg(test)]
 pub use annotate::Tool;
+pub use signed::SignatureList;
 
 /// Space around the column and between pages, in pixels.
 const MARGIN: f32 = 16.;
@@ -57,6 +59,8 @@ pub enum PdfEvent {
     /// Loaded, reloaded, failed or added to: the status bar's facts or the
     /// tab's modified mark changed.
     Changed,
+    /// The signature details were asked for.
+    ShowSignatures,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -260,6 +264,7 @@ pub struct PdfView {
     /// one shown, so only the latest is shown.
     opening: u64,
     ann: annotate::Annotations,
+    signed: signed::Signed,
     _subs: Vec<Subscription>,
 }
 
@@ -335,6 +340,7 @@ impl PdfView {
             current_page: 0,
             opening: 0,
             ann: annotate::Annotations::new(),
+            signed: signed::Signed::new(),
             _subs: subs,
         };
         view.open("", cx);
@@ -359,6 +365,7 @@ impl PdfView {
                 this.load = match result {
                     Ok(opened) => {
                         this.ann.load(opened.items, opened.saveable);
+                        this.signed.load(opened.signatures, opened.certified);
                         Load::Ready(Arc::new(opened.doc))
                     }
                     Err(OpenError::Password) => Load::Password { wrong: retried },
@@ -384,21 +391,29 @@ impl PdfView {
     }
 
     /// Draw the pages from `bytes` instead, keeping the place, the zoom and
-    /// the items (the same file with its items made permanent, say).
-    fn redraw(&mut self, bytes: Arc<Vec<u8>>, cx: &mut Context<Self>) {
+    /// the items (the same file with its items made permanent, say). With
+    /// `editable`, the file's own items are left out, being drawn as items;
+    /// without, the pages are drawn just as they are.
+    fn redraw(&mut self, bytes: Arc<Vec<u8>>, editable: bool, cx: &mut Context<Self>) {
         self.opening += 1;
         let opening = self.opening;
         let password = self.password.read(cx).value().to_string();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { Document::open_editable(bytes, &password) })
+                .spawn(async move {
+                    if editable {
+                        Document::open_editable(bytes, &password).map(|o| o.doc)
+                    } else {
+                        Document::open(bytes, &password)
+                    }
+                })
                 .await;
             this.update(cx, |this, cx| {
-                if let Ok(opened) = result
+                if let Ok(doc) = result
                     && this.opening == opening
                 {
-                    this.show_document(opened.doc, cx);
+                    this.show_document(doc, cx);
                 }
             })
             .ok();
@@ -447,6 +462,7 @@ impl PdfView {
                 }
                 this.bytes = bytes;
                 this.ann.load(opened.items, opened.saveable);
+                this.signed.load(opened.signatures, opened.certified);
                 this.show_document(opened.doc, cx);
             })
             .ok();
@@ -939,7 +955,7 @@ impl PdfView {
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cancel_items(window, cx) {
+        if self.cancel_signed(cx) || self.cancel_items(window, cx) {
             return;
         }
         if self.find.is_some() {
@@ -1552,6 +1568,8 @@ impl Render for PdfView {
         let find = self.render_find(cx);
         let pad = self.render_pad(cx);
         let confirm = self.render_confirm(cx);
+        let signed_bar = self.render_signed_bar(cx);
+        let ask = self.render_ask_comments(cx);
         let this = cx.entity();
         let measure = canvas(
             move |bounds, _, cx| {
@@ -1566,7 +1584,7 @@ impl Render for PdfView {
         )
         .absolute()
         .size_full();
-        root.child(toolbar).child(
+        root.child(toolbar).children(signed_bar).child(
             div()
                 .flex_1()
                 .min_h_0()
@@ -1599,7 +1617,8 @@ impl Render for PdfView {
                     d.child(div().absolute().top(px(12.)).right(px(28.)).child(bar))
                 })
                 .children(pad)
-                .children(confirm),
+                .children(confirm)
+                .children(ask),
         )
     }
 }
@@ -1613,10 +1632,12 @@ pub(crate) mod tests {
     };
 
     use super::annotate::TURN_OUT;
-    use super::{GAP, LINE_STEP, Load, PdfView, Pos, Selection, Tool, Zoom};
-    use mdedit_core::pdf::{Document, Item, Kind};
+    use super::{GAP, LINE_STEP, Load, PdfEvent, PdfView, Pos, Selection, Tool, Zoom};
+    use mdedit_core::pdf::{Document, Item, Kind, Status};
     use pdf_writer::types::{ActionType, AnnotationType};
     use pdf_writer::{Content, Finish, Name, Pdf, Rect as PRect, Ref, Str};
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::sync::Arc;
 
     /// Three US Letter pages, each with a line of Helvetica: "Page one
@@ -2315,6 +2336,190 @@ pub(crate) mod tests {
         assert!(doc.items().is_empty());
         let t = doc.text(0);
         assert!(t.text_of(0..t.glyphs.len()).contains("Received"));
+    }
+
+    /// A test file made by `mdedit-core/src/pdf/testdata/make.py`.
+    pub(crate) fn signed_fixture(name: &str) -> Vec<u8> {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../mdedit-core/src/pdf/testdata/"
+        );
+        std::fs::read(format!("{dir}{name}")).unwrap()
+    }
+
+    fn status(cx: &mut TestAppContext, view: &Entity<PdfView>) -> Status {
+        cx.update(|cx| view.read(cx).status_of(0, cx).unwrap())
+    }
+
+    #[gpui_kit::test]
+    fn a_signature_is_checked_and_its_signer_can_be_trusted(cx: &mut TestAppContext) {
+        let (h, view) = open(cx, signed_fixture("signed-rsa.pdf"));
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.signatures().len(), 1);
+            assert_eq!(v.signatures()[0].who(), "Test Signer");
+            assert_eq!(v.certified(), None);
+        });
+        assert_eq!(
+            status(cx, &view),
+            Status::Good {
+                trusted: false,
+                changed: false
+            },
+            "intact, but nobody vouches for the ID"
+        );
+        let fingerprint = view.read_with(cx, |v, _| {
+            v.signatures()[0]
+                .signer
+                .as_ref()
+                .unwrap()
+                .fingerprint
+                .clone()
+        });
+        cx.update(|cx| {
+            crate::state::AppState::update_prefs(cx, |p| p.trusted_ids.push(fingerprint))
+        });
+        assert_eq!(
+            status(cx, &view),
+            Status::Good {
+                trusted: true,
+                changed: false
+            }
+        );
+        // Details are asked for through the tab.
+        let asked = Rc::new(Cell::new(false));
+        let seen = asked.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&view, move |_, ev: &PdfEvent, _| {
+                if matches!(ev, PdfEvent::ShowSignatures) {
+                    seen.set(true);
+                }
+            })
+        });
+        cx.update(|cx| view.update(cx, |_, cx| cx.emit(PdfEvent::ShowSignatures)));
+        assert!(asked.get());
+
+        // An unsigned file has no signatures and no bar.
+        let (h2, plain) = open(cx, sample_pdf());
+        assert!(plain.read_with(cx, |v, _| v.signatures().is_empty()));
+        let _ = (h, h2);
+    }
+
+    #[gpui_kit::test]
+    fn adding_to_a_signed_document_is_saved_after_the_signature(cx: &mut TestAppContext) {
+        let original = signed_fixture("signed-rsa.pdf");
+        let (h, view) = open(cx, original.clone());
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.add_item(Item::new(0, Kind::Tick, (100., 100.), 20.), cx);
+                // Drawing it into the page would break the signature.
+                assert!(v.permanent_blocked().is_some());
+                v.ask_permanent(cx);
+                assert!(!v.ann.confirming, "not even asked");
+            })
+        });
+        let bytes = cx.update(|cx| view.update(cx, |v, cx| v.bytes_to_save(cx).unwrap()));
+        assert!(bytes.starts_with(&original), "the signed bytes are kept");
+        cx.update(|cx| view.update(cx, |v, cx| v.mark_saved(bytes, cx)));
+        frames(cx, h);
+        // A comment is a change any signer allows unless they certified.
+        assert_eq!(
+            status(cx, &view),
+            Status::Good {
+                trusted: false,
+                changed: true
+            }
+        );
+        assert!(view.read_with(cx, |v, _| v.signatures()[0].later.comments));
+    }
+
+    #[gpui_kit::test]
+    fn a_locked_document_cant_be_added_to(cx: &mut TestAppContext) {
+        let (h, view) = open(cx, signed_fixture("certified-p1.pdf"));
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.certified(), Some(1));
+            assert_eq!(v.tools_blocked(), Some("The signer locked this document"));
+        });
+        cx.update(|cx| view.update(cx, |v, cx| v.set_tool(Tool::Tick, cx)));
+        assert_eq!(view.read_with(cx, |v, _| v.ann.tool), Tool::Select);
+        let _ = h;
+    }
+
+    #[gpui_kit::test]
+    fn comments_on_a_form_only_document_are_asked_about_once(cx: &mut TestAppContext) {
+        let (h, view) = open(cx, signed_fixture("certified-p2.pdf"));
+        assert_eq!(view.read_with(cx, |v, _| v.certified()), Some(2));
+        cx.update(|cx| view.update(cx, |v, cx| v.set_tool(Tool::Tick, cx)));
+        frames(cx, h);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.ann.tool, Tool::Select, "not until they say yes");
+            assert_eq!(v.signed.asking, Some(Tool::Tick));
+        });
+        // Escape is no.
+        keys(cx, h, "escape");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.signed.asking, None);
+            assert_eq!(v.ann.tool, Tool::Select);
+        });
+        cx.update(|cx| view.update(cx, |v, cx| v.set_tool(Tool::Tick, cx)));
+        cx.update(|cx| view.update(cx, |v, cx| v.allow_comments(cx)));
+        assert_eq!(view.read_with(cx, |v, _| v.ann.tool), Tool::Tick);
+        // Once said, not asked again in this tab.
+        cx.update(|cx| view.update(cx, |v, cx| v.set_tool(Tool::Cross, cx)));
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.ann.tool, Tool::Cross);
+            assert_eq!(v.signed.asking, None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_signed_version_can_be_viewed_and_left(cx: &mut TestAppContext) {
+        // Signed, then "Received" drawn into the page by some other app.
+        let signed = signed_fixture("signed-rsa.pdf");
+        let received = Item::new(
+            0,
+            Kind::Text {
+                text: "Received".into(),
+            },
+            (300., 300.),
+            16.,
+        );
+        let changed = mdedit_core::pdf::flatten(&Arc::new(signed), &[received]).unwrap();
+        let (h, view) = open(cx, changed);
+        assert!(
+            matches!(status(cx, &view), Status::Bad(_)),
+            "the pages changed"
+        );
+        let page_text = |cx: &mut TestAppContext| {
+            view.read_with(cx, |v, _| {
+                let t = &v.texts[&0];
+                t.text_of(0..t.glyphs.len())
+            })
+        };
+        assert!(page_text(cx).contains("Received"));
+        let tick = Item::new(0, Kind::Tick, (100., 100.), 20.);
+        cx.update(|cx| view.update(cx, |v, cx| v.add_item(tick.clone(), cx)));
+
+        cx.update(|cx| view.update(cx, |v, cx| v.view_signed(0, cx)));
+        frames(cx, h);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.viewing_signed(), Some(0));
+            assert!(v.tools_blocked().is_some(), "an old version isn't added to");
+        });
+        assert!(!page_text(cx).contains("Received"), "as it was signed");
+        let drawn = cx
+            .update_window(h, |_, window, cx| {
+                let v = view.read(cx);
+                let layout = v.layout().unwrap();
+                v.render_items(0, &layout, window, cx).len()
+            })
+            .unwrap();
+        assert_eq!(drawn, 0, "today's items aren't drawn over it");
+
+        keys(cx, h, "escape");
+        frames(cx, h);
+        assert_eq!(view.read_with(cx, |v, _| v.viewing_signed()), None);
+        assert!(page_text(cx).contains("Received"));
+        assert_eq!(items(cx, &view), [tick], "nothing lost on the way");
     }
 
     #[test]

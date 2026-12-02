@@ -26,6 +26,7 @@ use mdedit_core::{os, project, themes};
 use crate::actions::*;
 use crate::doc::{DiskChoice, DocEvent, DocView};
 use crate::files::{FilesEvent, FilesPanel};
+use crate::pdf_view::{PdfView, SignatureList};
 use crate::state::AppState;
 use crate::theme;
 use mdedit_core::watch::{self, Watch};
@@ -53,6 +54,8 @@ enum SidebarTab {
     Files,
     Outline,
     Backlinks,
+    /// A signed PDF's signatures; Backlinks' place while one is active.
+    Signatures,
 }
 
 /// The sidebar's edge, being dragged. Nothing is drawn under the pointer.
@@ -115,6 +118,8 @@ pub struct Workspace {
     files: Entity<FilesPanel>,
     sidebar_open: bool,
     sidebar_tab: SidebarTab,
+    /// The Signatures tab's list, for the PDF it was made for.
+    signature_list: Option<(WeakEntity<PdfView>, Entity<SignatureList>)>,
     /// As last set by dragging its edge; drawn narrower if the window is.
     sidebar_width: f32,
     /// Its edge is being dragged, so the width is saved when it is let go.
@@ -219,6 +224,7 @@ impl Workspace {
             // With no folder open, Files has nothing to show; the outline
             // does.
             sidebar_tab: SidebarTab::Outline,
+            signature_list: None,
             sidebar_width,
             sidebar_resizing: false,
             reveal_pending: None,
@@ -313,6 +319,13 @@ impl Workspace {
                     DocEvent::Open(paths) => this.open_paths(paths.clone(), window, cx),
                     DocEvent::Notice(m) => {
                         window.push_notification(Notification::warning(m.clone()), cx)
+                    }
+                    DocEvent::ShowSignatures => {
+                        this.sidebar_tab = SidebarTab::Signatures;
+                        if !this.sidebar_open {
+                            this.sidebar_open = true;
+                            AppState::update_prefs(cx, |p| p.sidebar_open = true);
+                        }
                     }
                     DocEvent::Changed => {}
                 }
@@ -2049,7 +2062,38 @@ impl Workspace {
 }
 
 impl Workspace {
-    fn render_sidebar_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The active tab's signed PDF, if it is one.
+    fn signed_pdf(&self, cx: &App) -> Option<Entity<PdfView>> {
+        let pdf = self.active_doc()?.read(cx).pdf()?.clone();
+        (!pdf.read(cx).signatures().is_empty()).then_some(pdf)
+    }
+
+    /// The list for the Signatures tab, made for the active PDF.
+    fn signature_list(&mut self, cx: &mut Context<Self>) -> Option<Entity<SignatureList>> {
+        let Some(pdf) = self.signed_pdf(cx) else {
+            self.signature_list = None;
+            return None;
+        };
+        if let Some((of, list)) = &self.signature_list
+            && of.upgrade().is_some_and(|of| of == pdf)
+        {
+            return Some(list.clone());
+        }
+        let list = cx.new(|cx| SignatureList::new(&pdf, cx));
+        self.signature_list = Some((pdf.downgrade(), list.clone()));
+        Some(list)
+    }
+
+    /// The tab shown: Signatures only while a signed PDF is active.
+    fn shown_sidebar_tab(&self, signed: bool) -> SidebarTab {
+        match self.sidebar_tab {
+            SidebarTab::Signatures if !signed => SidebarTab::Backlinks,
+            SidebarTab::Backlinks if signed => SidebarTab::Signatures,
+            t => t,
+        }
+    }
+
+    fn render_sidebar_tabs(&self, signed: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (fg, muted, active_bg) = (theme.foreground, theme.muted_foreground, theme.background);
         let tab = |id: &'static str,
@@ -2076,7 +2120,12 @@ impl Workspace {
                     cx.notify();
                 }))
         };
-        let current = self.sidebar_tab;
+        let current = self.shown_sidebar_tab(signed);
+        let (third, third_label, third_id) = if signed {
+            (SidebarTab::Signatures, "Signatures", "tab-signatures")
+        } else {
+            (SidebarTab::Backlinks, "Backlinks", "tab-backlinks")
+        };
         div()
             .flex()
             .gap(px(2.))
@@ -2094,13 +2143,7 @@ impl Workspace {
                 current,
                 cx,
             ))
-            .child(tab(
-                "tab-backlinks",
-                "Backlinks",
-                SidebarTab::Backlinks,
-                current,
-                cx,
-            ))
+            .child(tab(third_id, third_label, third, current, cx))
     }
 
     /// The active document's headings; the one the caret is under is
@@ -2347,6 +2390,8 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_window_title(&self.window_title(cx));
         let sidebar_width = self.sidebar_width_in(window);
+        let signatures = self.signature_list(cx);
+        let shown_tab = self.shown_sidebar_tab(signatures.is_some());
         let theme = cx.theme();
         let (bg, fg, sidebar_bg, border, drop_bg) = (
             theme.background,
@@ -2424,16 +2469,22 @@ impl Render for Workspace {
                                 .border_color(border)
                                 .flex()
                                 .flex_col()
-                                .child(self.render_sidebar_tabs(cx))
-                                .child(div().flex_1().min_h_0().child(match self.sidebar_tab {
-                                    SidebarTab::Files => self.files.clone().into_any_element(),
-                                    SidebarTab::Outline => {
-                                        self.render_outline(cx).into_any_element()
-                                    }
-                                    SidebarTab::Backlinks => {
-                                        self.render_backlinks(cx).into_any_element()
-                                    }
-                                }))
+                                .child(self.render_sidebar_tabs(signatures.is_some(), cx))
+                                .child(
+                                    div().flex_1().min_h_0().child(match shown_tab {
+                                        SidebarTab::Files => self.files.clone().into_any_element(),
+                                        SidebarTab::Outline => {
+                                            self.render_outline(cx).into_any_element()
+                                        }
+                                        SidebarTab::Backlinks => {
+                                            self.render_backlinks(cx).into_any_element()
+                                        }
+                                        SidebarTab::Signatures => signatures
+                                            .clone()
+                                            .map(|l| l.into_any_element())
+                                            .unwrap_or_else(|| div().into_any_element()),
+                                    }),
+                                )
                                 .child(self.render_sidebar_handle(cx)),
                         )
                     })
@@ -2739,6 +2790,54 @@ mod tests {
         }));
         let editor = doc.read_with(cx, |d, _| d.markdown().cloned().unwrap());
         assert_eq!(editor.read_with(cx, |e, _| e.selection().head), 7);
+    }
+
+    #[gpui_kit::test]
+    fn a_signed_pdf_lists_its_signatures_in_the_sidebar(cx: &mut TestAppContext) {
+        let (h, ws) = setup(cx);
+        let dir = scratch("signed");
+        let signed = dir.join("signed.pdf");
+        let plain = dir.join("plain.pdf");
+        std::fs::write(
+            &signed,
+            crate::pdf_view::tests::signed_fixture("signed-rsa.pdf"),
+        )
+        .unwrap();
+        std::fs::write(&plain, crate::pdf_view::tests::sample_pdf()).unwrap();
+        cx.update_window(h, |_, window, cx| {
+            ws.update(cx, |ws, cx| ws.open_paths(vec![signed.clone()], window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let doc = ws.read_with(cx, |ws, _| ws.active_doc().cloned().unwrap());
+        let pdf = doc.read_with(cx, |d, _| d.pdf().cloned()).unwrap();
+        // Details: the sidebar opens on the signatures.
+        ws.update(cx, |ws, cx| {
+            ws.sidebar_open = false;
+            cx.notify()
+        });
+        pdf.update(cx, |_, cx| {
+            cx.emit(crate::pdf_view::PdfEvent::ShowSignatures)
+        });
+        cx.run_until_parked();
+        ws.read_with(cx, |ws, cx| {
+            assert!(ws.sidebar_open);
+            assert!(ws.signed_pdf(cx).is_some());
+            assert!(ws.shown_sidebar_tab(true) == super::SidebarTab::Signatures);
+            assert!(ws.signature_list.is_some(), "made when drawn");
+        });
+
+        // An unsigned PDF has no such tab: Backlinks is back in its place.
+        cx.update_window(h, |_, window, cx| {
+            ws.update(cx, |ws, cx| ws.open_paths(vec![plain.clone()], window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        ws.read_with(cx, |ws, cx| {
+            assert!(ws.signed_pdf(cx).is_none());
+            assert!(ws.shown_sidebar_tab(false) == super::SidebarTab::Backlinks);
+            assert!(ws.signature_list.is_none());
+        });
     }
 
     #[gpui_kit::test]

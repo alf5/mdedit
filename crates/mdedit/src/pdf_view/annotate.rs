@@ -196,7 +196,11 @@ impl PdfView {
     }
 
     pub fn set_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
-        if self.ann.saveable.is_err() {
+        if self.ann.saveable.is_err() || self.tools_blocked().is_some() {
+            return;
+        }
+        if tool != Tool::Select && tool != self.ann.tool && self.needs_comment_ok() {
+            self.ask_comments(tool, cx);
             return;
         }
         self.finish_edit(cx);
@@ -224,7 +228,10 @@ impl PdfView {
     /// Ask before making the items permanent.
     pub fn ask_permanent(&mut self, cx: &mut Context<Self>) {
         self.finish_edit(cx);
-        if self.ann.saveable.is_ok() && !self.ann.items.is_empty() {
+        if self.ann.saveable.is_ok()
+            && !self.ann.items.is_empty()
+            && self.permanent_blocked().is_none()
+        {
             self.ann.confirming = true;
             cx.notify();
         }
@@ -234,7 +241,10 @@ impl PdfView {
     pub fn make_permanent(&mut self, cx: &mut Context<Self>) {
         self.ann.confirming = false;
         self.finish_edit(cx);
-        if self.ann.items.is_empty() || self.ann.saveable.is_err() {
+        if self.ann.items.is_empty()
+            || self.ann.saveable.is_err()
+            || self.permanent_blocked().is_some()
+        {
             return;
         }
         let base = self.ann.base.clone().unwrap_or_else(|| self.bytes.clone());
@@ -257,7 +267,7 @@ impl PdfView {
     /// Draw the pages from the current base.
     fn show_base(&mut self, cx: &mut Context<Self>) {
         let bytes = self.ann.base.clone().unwrap_or_else(|| self.bytes.clone());
-        self.redraw(bytes, cx);
+        self.redraw(bytes, true, cx);
     }
 
     /// Go back or forward to `to`, keeping where things are now in `keep`.
@@ -280,6 +290,7 @@ impl PdfView {
     pub fn mark_saved(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         self.bytes = Arc::new(bytes);
         self.ann.mark_saved();
+        self.refresh_signatures(cx);
         cx.emit(PdfEvent::Changed);
         cx.notify();
     }
@@ -399,6 +410,9 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.viewing_signed().is_some() {
+            return false;
+        }
         let Some(layout) = self.layout() else {
             return false;
         };
@@ -760,6 +774,10 @@ impl PdfView {
         window: &Window,
         cx: &App,
     ) -> Vec<AnyElement> {
+        // An earlier version is shown as it was, without today's items.
+        if self.viewing_signed().is_some() {
+            return Vec::new();
+        }
         let scale = layout.scale;
         let dpr_scale = scale * window.scale_factor();
         let editing = self.ann.editing.as_ref();
@@ -884,13 +902,16 @@ impl PdfView {
     /// The tool buttons for the toolbar.
     pub(super) fn render_tools(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let tool = self.ann.tool;
-        let why = self.ann.saveable.err().map(|e| {
-            let mut s = e.to_string();
-            if let Some(f) = s.get_mut(0..1) {
-                f.make_ascii_uppercase();
-            }
-            s
+        let why = self.tools_blocked().map(String::from).or_else(|| {
+            self.ann.saveable.err().map(|e| {
+                let mut s = e.to_string();
+                if let Some(f) = s.get_mut(0..1) {
+                    f.make_ascii_uppercase();
+                }
+                s
+            })
         });
+        let permanent_why = why.clone().or(self.permanent_blocked().map(String::from));
         let button = |id: &'static str, t: Tool, tip: &'static str| {
             Button::new(id)
                 .xsmall()
@@ -918,11 +939,12 @@ impl PdfView {
                 .xsmall()
                 .ghost()
                 .label("Make Permanent")
-                .disabled(why.is_some() || self.ann.items.is_empty())
-                .tooltip(
+                .disabled(permanent_why.is_some() || self.ann.items.is_empty())
+                .tooltip(permanent_why.unwrap_or_else(|| {
                     "Make what you added part of the page, so it can't be moved, changed or \
-                     removed",
-                )
+                     removed"
+                        .into()
+                }))
                 .on_click(cx.listener(|this, _, _, cx| this.ask_permanent(cx)))
                 .into_any_element(),
         );

@@ -550,6 +550,9 @@ pub struct Editable {
     pub doc: Document,
     pub items: Vec<Item>,
     pub saveable: Result<(), SaveError>,
+    /// Its signatures, checked, and what its certification permits.
+    pub signatures: Vec<super::Signature>,
+    pub certified: Option<u8>,
 }
 
 /// Can items be saved into `original`?
@@ -564,39 +567,35 @@ pub fn check(original: &[u8]) -> Result<(), SaveError> {
 impl Document {
     /// Open `bytes` to view and add to. Items in a file that can't be
     /// saved into stay part of the page: they can't be changed anyway.
+    /// Signatures are checked against the file as it is.
     pub fn open_editable(
         bytes: Arc<Vec<u8>>,
         password: &str,
     ) -> Result<Editable, super::OpenError> {
         let doc = Document::open(bytes.clone(), password)?;
+        let signatures = doc.signatures(&bytes);
+        let certified = doc.certification();
         let saveable = check(&bytes);
-        if saveable.is_err() {
-            return Ok(Editable {
-                doc,
-                items: Vec::new(),
-                saveable,
-            });
-        }
-        let items = doc.items();
-        if items.is_empty() {
-            return Ok(Editable {
-                doc,
-                items,
-                saveable,
-            });
-        }
-        match save(&bytes, &[]).map(|b| Document::open(Arc::new(b), "")) {
-            Ok(Ok(bare)) => Ok(Editable {
-                doc: bare,
-                items,
-                saveable,
-            }),
-            _ => Ok(Editable {
-                doc,
-                items: Vec::new(),
-                saveable: Err(SaveError::Damaged),
-            }),
-        }
+        let items = if saveable.is_ok() {
+            doc.items()
+        } else {
+            Vec::new()
+        };
+        let (doc, items, saveable) = if items.is_empty() {
+            (doc, items, saveable)
+        } else {
+            match save(&bytes, &[]).map(|b| Document::open(Arc::new(b), "")) {
+                Ok(Ok(bare)) => (bare, items, saveable),
+                _ => (doc, Vec::new(), Err(SaveError::Damaged)),
+            }
+        };
+        Ok(Editable {
+            doc,
+            items,
+            saveable,
+            signatures,
+            certified,
+        })
     }
 }
 

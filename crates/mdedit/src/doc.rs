@@ -62,6 +62,8 @@ pub enum DocEvent {
     Open(Vec<PathBuf>),
     /// A message for the user.
     Notice(String),
+    /// A signed PDF's signature details were asked for.
+    ShowSignatures,
 }
 
 /// What to do about a file that changed underneath its tab.
@@ -183,10 +185,13 @@ impl DocView {
             Content::Pdf(bytes) => {
                 let pdf = cx.new(|cx| PdfView::new(bytes, window, cx));
                 doc._subs
-                    .push(cx.subscribe(&pdf, |this, pdf, _: &PdfEvent, cx| {
-                        this.dirty = pdf.read(cx).is_dirty();
-                        cx.emit(DocEvent::Changed);
-                        cx.notify();
+                    .push(cx.subscribe(&pdf, |this, pdf, ev: &PdfEvent, cx| match ev {
+                        PdfEvent::Changed => {
+                            this.dirty = pdf.read(cx).is_dirty();
+                            cx.emit(DocEvent::Changed);
+                            cx.notify();
+                        }
+                        PdfEvent::ShowSignatures => cx.emit(DocEvent::ShowSignatures),
                     }));
                 Body::Pdf(pdf)
             }

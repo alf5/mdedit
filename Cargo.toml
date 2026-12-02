@@ -22,3 +22,10 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+# Making an RSA key is big-number arithmetic that takes minutes unoptimised;
+# optimised, a second. Only these crates, so debug builds stay quick.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+[profile.dev.package.rsa]
+opt-level = 3

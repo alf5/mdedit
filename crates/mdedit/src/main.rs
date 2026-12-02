@@ -7,6 +7,7 @@
 
 mod actions;
 mod assets;
+mod digital_ids;
 mod doc;
 mod editor;
 mod files;

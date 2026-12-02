@@ -320,6 +320,8 @@ impl Workspace {
                     DocEvent::Notice(m) => {
                         window.push_notification(Notification::warning(m.clone()), cx)
                     }
+                    DocEvent::Sign { save_as } => this.sign_doc(doc.clone(), *save_as, window, cx),
+                    DocEvent::ManageIds => this.manage_ids(window, cx),
                     DocEvent::ShowSignatures => {
                         this.sidebar_tab = SidebarTab::Signatures;
                         if !this.sidebar_open {
@@ -831,6 +833,73 @@ impl Workspace {
             }
             Some(path) => self.write(doc, &path, then, window, cx),
             None => self.save_doc_as(doc, then, window, cx),
+        }
+    }
+
+    /// Save a PDF that is ready to be signed: signing happens as it is
+    /// written. In place, unless the file changed on disk; or to a new
+    /// file, `name-signed.pdf` to begin with.
+    fn sign_doc(
+        &mut self,
+        doc: Entity<DocView>,
+        save_as: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = doc.read(cx).path.clone();
+        match (save_as, path) {
+            (false, Some(path)) if self.watch.changed(&path) => {
+                doc.update(cx, |d, cx| {
+                    d.forget_signing(cx);
+                    d.stale = true;
+                    cx.notify();
+                });
+                window.push_notification(
+                    Notification::warning(
+                        "The file changed on disk, so it wasn't signed. Choose what to keep, then sign again.",
+                    ),
+                    cx,
+                );
+            }
+            (false, Some(path)) => self.write(doc, &path, Then::Nothing, window, cx),
+            (_, path) => {
+                let dir = path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+                    .or_else(dirs::document_dir)
+                    .or_else(dirs::home_dir)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let stem = path
+                    .as_deref()
+                    .and_then(Path::file_stem)
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "document".into());
+                let rx = cx.prompt_for_new_path(&dir, Some(&format!("{stem}-signed.pdf")));
+                cx.spawn_in(window, async move |this, cx| {
+                    let chosen = match rx.await {
+                        Ok(Ok(Some(path))) => Some(path),
+                        _ => None,
+                    };
+                    this.update_in(cx, |this, window, cx| match chosen {
+                        Some(path) => this.write(doc, &path, Then::Nothing, window, cx),
+                        None => doc.update(cx, |d, cx| d.forget_signing(cx)),
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Open the settings at the Digital IDs.
+    fn manage_ids(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(&OpenSettings, window, cx);
+        if let Some(page) = self
+            .active_doc()
+            .and_then(|d| d.read(cx).settings_page().cloned())
+        {
+            page.update(cx, |p, cx| p.show_ids(cx));
         }
     }
 
@@ -2838,6 +2907,70 @@ mod tests {
             assert!(ws.shown_sidebar_tab(false) == super::SidebarTab::Backlinks);
             assert!(ws.signature_list.is_none());
         });
+    }
+
+    #[gpui_kit::test]
+    fn signing_with_a_digital_id_writes_the_signed_file(cx: &mut TestAppContext) {
+        use mdedit_core::pdf::{Check, Document};
+        let (h, ws) = setup(cx);
+        let dir = scratch("sign");
+        let path = dir.join("form.pdf");
+        std::fs::write(&path, crate::pdf_view::tests::sample_pdf()).unwrap();
+        crate::pdf_view::tests::digital_id(cx, "Disk Signer");
+        cx.update_window(h, |_, window, cx| {
+            ws.update(cx, |ws, cx| ws.open_paths(vec![path.clone()], window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let doc = ws.read_with(cx, |ws, _| ws.active_doc().cloned().unwrap());
+        let pdf = doc.read_with(cx, |d, _| d.pdf().cloned()).unwrap();
+        let sign = |cx: &mut TestAppContext, pdf: &Entity<crate::pdf_view::PdfView>| {
+            cx.update_window(h, |_, window, cx| {
+                pdf.update(cx, |p, cx| {
+                    p.sign_box(0, [100., 100., 320., 166.], window, cx);
+                    p.fill_sign_dialog("password1", false, false, window, cx);
+                    p.sign_now(false, cx);
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+
+        // Changed on disk meanwhile: not signed, and the tab says so.
+        let mut theirs = crate::pdf_view::tests::sample_pdf();
+        theirs.extend_from_slice(b"\n% theirs\n");
+        std::fs::write(&path, &theirs).unwrap();
+        sign(cx, &pdf);
+        assert_eq!(std::fs::read(&path).unwrap(), theirs, "left alone");
+        assert!(doc.read_with(cx, |d, _| d.stale));
+        assert!(!pdf.read_with(cx, |p, _| p.signing_pending()));
+
+        // Taken from disk: signed and saved in place.
+        cx.update_window(h, |_, window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.resolve_disk(doc.clone(), DiskChoice::Reload, window, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // A fresh viewer on what's on disk now.
+        let pdf = doc.read_with(cx, |d, _| d.pdf().cloned()).unwrap();
+        assert_eq!(pdf.read_with(cx, |p, _| p.byte_len()), theirs.len());
+        sign(cx, &pdf);
+        let on_disk = std::fs::read(&path).unwrap();
+        assert!(on_disk.starts_with(&theirs), "appended to");
+        let signed = Document::open(std::sync::Arc::new(on_disk.clone()), "").unwrap();
+        let sigs = signed.signatures(&on_disk);
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].check, Check::Valid);
+        assert!(!doc.read_with(cx, |d, _| d.is_dirty() || d.stale));
+        assert_eq!(pdf.read_with(cx, |p, _| p.signatures().len()), 1);
+        // Its own write isn't news.
+        let watch = ws.read_with(cx, |ws, _| ws.watch.clone());
+        watch.check_all();
+        cx.run_until_parked();
+        assert!(!doc.read_with(cx, |d, _| d.stale));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui_kit::test]

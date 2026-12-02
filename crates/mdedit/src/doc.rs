@@ -64,6 +64,13 @@ pub enum DocEvent {
     Notice(String),
     /// A signed PDF's signature details were asked for.
     ShowSignatures,
+    /// A PDF is ready to be signed: save it (to a new file, with
+    /// `save_as`) to sign.
+    Sign {
+        save_as: bool,
+    },
+    /// The Digital IDs in the settings were asked for.
+    ManageIds,
 }
 
 /// What to do about a file that changed underneath its tab.
@@ -159,6 +166,13 @@ impl DocView {
         doc
     }
 
+    pub fn settings_page(&self) -> Option<&Entity<SettingsPage>> {
+        match &self.body {
+            Body::Settings(page) => Some(page),
+            _ => None,
+        }
+    }
+
     pub fn is_settings(&self) -> bool {
         matches!(self.body, Body::Settings(_))
     }
@@ -192,6 +206,8 @@ impl DocView {
                             cx.notify();
                         }
                         PdfEvent::ShowSignatures => cx.emit(DocEvent::ShowSignatures),
+                        PdfEvent::Sign { save_as } => cx.emit(DocEvent::Sign { save_as: *save_as }),
+                        PdfEvent::ManageIds => cx.emit(DocEvent::ManageIds),
                     }));
                 Body::Pdf(pdf)
             }
@@ -554,7 +570,17 @@ impl DocView {
 
     /// Text can be saved anywhere; a binary only back where it came from.
     pub fn can_save_as(&self) -> bool {
-        matches!(self.body, Body::Text { .. } | Body::Markdown { .. })
+        matches!(
+            self.body,
+            Body::Text { .. } | Body::Markdown { .. } | Body::Pdf(_)
+        )
+    }
+
+    /// A save that was to sign the PDF didn't happen: drop the signing.
+    pub fn forget_signing(&mut self, cx: &mut Context<Self>) {
+        if let Body::Pdf(pdf) = &self.body {
+            pdf.update(cx, |p, cx| p.forget_signing(cx));
+        }
     }
 
     pub fn can_save(&self) -> bool {

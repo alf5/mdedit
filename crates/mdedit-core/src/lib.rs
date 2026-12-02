@@ -8,6 +8,7 @@ pub mod attach;
 pub mod buffer;
 pub mod d2;
 pub mod detach;
+pub mod digital_ids;
 pub mod display;
 pub mod docx;
 pub mod edit;

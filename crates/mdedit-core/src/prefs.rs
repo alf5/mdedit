@@ -107,6 +107,13 @@ pub struct Prefs {
     /// Digital IDs trusted to be who they say: SHA-256 fingerprints of
     /// their certificates, lowercase hex.
     pub trusted_ids: Vec<String>,
+    /// The Digital ID to sign with unless another is picked: its
+    /// fingerprint.
+    pub default_id: Option<String>,
+    /// What the last signature with a Digital ID said: its reason, and
+    /// whether it showed the drawn signature.
+    pub sign_reason: Option<String>,
+    pub sign_drawn: bool,
 }
 
 impl Default for Prefs {
@@ -129,6 +136,9 @@ impl Default for Prefs {
             line_spacing: 1.0,
             signature: None,
             trusted_ids: Vec::new(),
+            default_id: None,
+            sign_reason: None,
+            sign_drawn: true,
         }
     }
 }

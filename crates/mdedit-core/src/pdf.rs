@@ -32,13 +32,19 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
 mod annot;
+mod sign;
 mod signature;
 mod write;
 
 pub use annot::{
     Editable, Item, Kind, MAX_SIZE, MIN_SIZE, SaveError, check, flatten, save, text_width,
 };
-pub use signature::{Changes, Check, Signature, Signer, Status, certification};
+pub use sign::{
+    DigitalId, IdError, KeyKind, Look, SignError, SignSpec, SignTime, sign, sign_preview,
+};
+pub use signature::{
+    Changes, Check, Signature, Signer, Status, certification, describe_certificate,
+};
 
 /// The largest side of a drawn page, in pixels. Past this a page costs more
 /// memory than any screen can show.

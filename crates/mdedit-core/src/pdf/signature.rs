@@ -417,7 +417,7 @@ fn walk_fields(
 }
 
 /// A certifying signature's permission, from its `/Reference`.
-fn doc_mdp(sig: &Dict<'_>) -> Option<u8> {
+pub(super) fn doc_mdp(sig: &Dict<'_>) -> Option<u8> {
     let refs = sig.get::<Array<'_>>(b"Reference")?;
     for r in refs.iter::<Dict<'_>>() {
         if r.get::<Name<'_>>(b"TransformMethod")
@@ -746,8 +746,13 @@ fn subject_key_id(cert: &Certificate) -> Option<Vec<u8>> {
     Some(inner.as_bytes().to_vec())
 }
 
+/// A DER certificate as people read it, if it is one.
+pub fn describe_certificate(der: &[u8]) -> Option<Signer> {
+    Certificate::from_der(der).ok().map(|c| describe(&c))
+}
+
 /// A certificate as people read it.
-fn describe(cert: &Certificate) -> Signer {
+pub(super) fn describe(cert: &Certificate) -> Signer {
     let tbs = &cert.tbs_certificate;
     let cn = name_part(&tbs.subject, "2.5.4.3");
     let org = name_part(&tbs.subject, "2.5.4.10");

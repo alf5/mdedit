@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -35,7 +36,10 @@ pub enum Tool {
     Text,
     Tick,
     Cross,
+    /// Draw a signature (an annotation, not a Digital ID signature).
     Sign,
+    /// Pick the place for a Digital ID signature.
+    DigitalId,
 }
 
 /// New items' sizes, in points: text's font size, a mark's side, a
@@ -199,6 +203,10 @@ impl PdfView {
         if self.ann.saveable.is_err() || self.tools_blocked().is_some() {
             return;
         }
+        if tool == Tool::DigitalId {
+            self.start_digital_signing(cx);
+            return;
+        }
         if tool != Tool::Select && tool != self.ann.tool && self.needs_comment_ok() {
             self.ask_comments(tool, cx);
             return;
@@ -222,7 +230,9 @@ impl PdfView {
         self.finish_edit(cx);
         self.ann.saveable.map_err(|e| e.to_string())?;
         let base = self.ann.base.as_ref().unwrap_or(&self.bytes);
-        mdedit_core::pdf::save(base, &self.ann.items).map_err(|e| e.to_string())
+        let bytes = mdedit_core::pdf::save(base, &self.ann.items).map_err(|e| e.to_string())?;
+        // Signed as the last step, so the signature covers the rest.
+        self.sign_if_asked(bytes)
     }
 
     /// Ask before making the items permanent.
@@ -288,6 +298,14 @@ impl PdfView {
 
     /// `bytes` were written: they are the file now.
     pub fn mark_saved(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.digital.just_signed) {
+            // Signed: read afresh, with the new signature, and undo starts
+            // over (it can't take back a signature).
+            self.ann.mark_saved();
+            self.reload(bytes, cx);
+            cx.emit(PdfEvent::Changed);
+            return;
+        }
         self.bytes = Arc::new(bytes);
         self.ann.mark_saved();
         self.refresh_signatures(cx);
@@ -395,7 +413,7 @@ impl PdfView {
     // ---------- the pointer ----------
 
     /// A column point as a point on page `page`, in points, not clamped.
-    fn page_point(layout: &Layout, page: usize, x: f32, y: f32) -> (f32, f32) {
+    pub(super) fn page_point(layout: &Layout, page: usize, x: f32, y: f32) -> (f32, f32) {
         (
             (x - layout.lefts[page]) / layout.scale,
             (y - layout.tops[page]) / layout.scale,
@@ -417,6 +435,10 @@ impl PdfView {
             return false;
         };
         let (x, y) = self.column_point(ev.position);
+        if self.digital_mouse_down(&layout, x, y) {
+            cx.notify();
+            return true;
+        }
         let reach = HANDLE / layout.scale;
         // A press in the text being typed is the input's.
         if let Some(e) = &self.ann.editing
@@ -492,6 +514,13 @@ impl PdfView {
 
     /// True while an item is being dragged.
     pub(super) fn items_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
+        if let Some(layout) = self.layout() {
+            let (x, y) = self.column_point(ev.position);
+            if self.digital_mouse_move(&layout, x, y) {
+                cx.notify();
+                return true;
+            }
+        }
         let Some((index, grip)) = self.ann.drag.as_ref().map(|d| (d.index, d.grip)) else {
             return false;
         };
@@ -519,7 +548,10 @@ impl PdfView {
         true
     }
 
-    pub(super) fn items_mouse_up(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn items_mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.digital_mouse_up(window, cx) {
+            return true;
+        }
         let Some(drag) = self.ann.drag.take() else {
             return false;
         };
@@ -532,7 +564,7 @@ impl PdfView {
     fn place(&mut self, page: usize, x: f32, y: f32, window: &mut Window, cx: &mut Context<Self>) {
         let before = self.ann.items.clone();
         let item = match self.ann.tool {
-            Tool::Select => return,
+            Tool::Select | Tool::DigitalId => return,
             Tool::Tick => Item::new(page, Kind::Tick, (x, y), MARK_SIZE),
             Tool::Cross => Item::new(page, Kind::Cross, (x, y), MARK_SIZE),
             Tool::Sign => {
@@ -899,6 +931,49 @@ impl PdfView {
         .into_any_element()
     }
 
+    /// Sign ▾: draw a signature, sign with a Digital ID, or manage IDs.
+    fn render_sign_menu(&self, why: Option<String>, cx: &mut Context<Self>) -> AnyElement {
+        let tool = self.ann.tool;
+        let this = cx.entity().downgrade();
+        Button::new("pdf-tool-sign")
+            .xsmall()
+            .map(|b| {
+                if matches!(tool, Tool::Sign | Tool::DigitalId) {
+                    b.outline()
+                } else {
+                    b.ghost()
+                }
+            })
+            .label("Sign")
+            .dropdown_caret(true)
+            .disabled(why.is_some())
+            .tooltip(why.unwrap_or_else(|| "Sign this document".into()))
+            .dropdown_menu(move |menu, _, _| {
+                let (draw, digital, manage) = (this.clone(), this.clone(), this.clone());
+                menu.item(
+                    PopupMenuItem::new("Draw Signature")
+                        .checked(tool == Tool::Sign)
+                        .on_click(move |_, _, cx| {
+                            draw.update(cx, |v, cx| v.set_tool(Tool::Sign, cx)).ok();
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Sign with Digital ID…").on_click(move |_, _, cx| {
+                        digital
+                            .update(cx, |v, cx| v.set_tool(Tool::DigitalId, cx))
+                            .ok();
+                    }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Manage Digital IDs…").on_click(move |_, _, cx| {
+                        manage.update(cx, |_, cx| cx.emit(PdfEvent::ManageIds)).ok();
+                    }),
+                )
+            })
+            .into_any_element()
+    }
+
     /// The tool buttons for the toolbar.
     pub(super) fn render_tools(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let tool = self.ann.tool;
@@ -930,9 +1005,7 @@ impl PdfView {
             button("pdf-tool-cross", Tool::Cross, "Add crosses")
                 .icon(gpui_kit::component::IconName::Close)
                 .into_any_element(),
-            button("pdf-tool-sign", Tool::Sign, "Sign")
-                .label("Sign")
-                .into_any_element(),
+            self.render_sign_menu(why.clone(), cx),
         ];
         out.push(
             Button::new("pdf-make-permanent")

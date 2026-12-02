@@ -155,7 +155,7 @@ pub fn text_width(line: &str) -> f32 {
 
 /// A character's code in WinAnsi, the encoding the standard fonts are drawn
 /// with; `?` for one it doesn't have.
-fn win_ansi(c: char) -> u8 {
+pub(super) fn win_ansi(c: char) -> u8 {
     match c as u32 {
         0x20..=0x7e | 0xa1..=0xac | 0xae..=0xff => c as u8,
         0xa0 | 0x09 => b' ',
@@ -335,7 +335,7 @@ impl Item {
 
     /// Its drawing: a form `width` by `height` points, y up, as PDF draws.
     /// Returns the size, the resources it needs and the content.
-    fn appearance(&self) -> (f32, f32, &'static str, Vec<u8>) {
+    pub(super) fn appearance(&self) -> (f32, f32, &'static str, Vec<u8>) {
         let (w, h) = self.box_size();
         let s = self.size;
         let mut out = String::new();
@@ -429,7 +429,7 @@ impl Item {
     }
 }
 
-const FONT_RESOURCES: &str = "<< /Font << /Helv << /Type /Font /Subtype /Type1 \
+pub(super) const FONT_RESOURCES: &str = "<< /Font << /Helv << /Type /Font /Subtype /Type1 \
      /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >>";
 
 /// A polyline as a smooth curve through the middles of its segments, which

@@ -33,6 +33,7 @@ use crate::actions::{
 use crate::theme::UI_FONT;
 
 mod annotate;
+mod digital;
 mod signed;
 #[cfg(test)]
 pub use annotate::Tool;
@@ -61,6 +62,10 @@ pub enum PdfEvent {
     Changed,
     /// The signature details were asked for.
     ShowSignatures,
+    /// Signing is ready: save (to a new file, with `save_as`) to sign.
+    Sign { save_as: bool },
+    /// The Digital IDs in the settings were asked for.
+    ManageIds,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -265,6 +270,7 @@ pub struct PdfView {
     opening: u64,
     ann: annotate::Annotations,
     signed: signed::Signed,
+    digital: digital::Digital,
     _subs: Vec<Subscription>,
 }
 
@@ -341,6 +347,7 @@ impl PdfView {
             opening: 0,
             ann: annotate::Annotations::new(),
             signed: signed::Signed::new(),
+            digital: digital::Digital::default(),
             _subs: subs,
         };
         view.open("", cx);
@@ -845,8 +852,8 @@ impl PdfView {
         cx.notify();
     }
 
-    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.items_mouse_up(cx) {
+    fn mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.items_mouse_up(window, cx) {
             return;
         }
         if !self.selecting {
@@ -955,7 +962,7 @@ impl PdfView {
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cancel_signed(cx) || self.cancel_items(window, cx) {
+        if self.cancel_digital(cx) || self.cancel_signed(cx) || self.cancel_items(window, cx) {
             return;
         }
         if self.find.is_some() {
@@ -1191,6 +1198,7 @@ impl PdfView {
                 .update(cx, |i, cx| i.set_value(shown, window, cx));
         }
         let tools = self.render_tools(cx);
+        let hint = self.render_digital_hint(cx);
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
         div()
@@ -1243,6 +1251,7 @@ impl PdfView {
                     .on_click(cx.listener(|this, _, _, cx| this.set_zoom(Zoom::FitWidth, cx))),
             )
             .child(div().flex_1())
+            .children(hint)
             .children(tools)
             .child(div().w(px(8.)))
             .child(
@@ -1443,6 +1452,7 @@ impl PdfView {
             }
         }
         el.children(self.render_items(page, layout, window, cx))
+            .children(self.render_sign_box(page, layout, cx))
             .into_any_element()
     }
 
@@ -1561,6 +1571,7 @@ impl Render for PdfView {
         self.fetch(&layout, near.clone(), window, cx);
 
         self.prepare_items(&layout, near.clone(), window);
+        self.prepare_sign_preview(window, cx);
         let pages: Vec<AnyElement> = near
             .map(|p| self.render_page(p, &layout, window, cx))
             .collect();
@@ -1570,6 +1581,7 @@ impl Render for PdfView {
         let confirm = self.render_confirm(cx);
         let signed_bar = self.render_signed_bar(cx);
         let ask = self.render_ask_comments(cx);
+        let sign_dialog = self.render_sign_dialog(cx);
         let this = cx.entity();
         let measure = canvas(
             move |bounds, _, cx| {
@@ -1618,7 +1630,8 @@ impl Render for PdfView {
                 })
                 .children(pad)
                 .children(confirm)
-                .children(ask),
+                .children(ask)
+                .children(sign_dialog),
         )
     }
 }
@@ -2520,6 +2533,185 @@ pub(crate) mod tests {
         assert_eq!(view.read_with(cx, |v, _| v.viewing_signed()), None);
         assert!(page_text(cx).contains("Received"));
         assert_eq!(items(cx, &view), [tick], "nothing lost on the way");
+    }
+
+    /// A Digital ID kept in a scratch folder for this test, unlocked with
+    /// `password1`.
+    pub(crate) fn digital_id(
+        cx: &mut TestAppContext,
+        name: &str,
+    ) -> mdedit_core::digital_ids::StoredId {
+        let dir = std::env::temp_dir().join(format!(
+            "mdedit-test-ids-{}-{}",
+            std::process::id(),
+            name.replace(' ', "-")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        cx.update(|cx| crate::state::AppState::set_ids_dir(cx, dir.clone()));
+        mdedit_core::digital_ids::IdStore::at(dir)
+            .create(name, None, "password1", mdedit_core::pdf::KeyKind::P256)
+            .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn a_box_is_dragged_or_clicked_for_a_digital_id_signature(cx: &mut TestAppContext) {
+        let (h, view) = open(cx, sample_pdf());
+        digital_id(cx, "Box Person");
+        use_tool(cx, h, &view, Tool::DigitalId);
+        assert_eq!(view.read_with(cx, |v, _| v.ann.tool), Tool::DigitalId);
+        let (a, b) = (
+            on_screen(cx, &view, 0, (100., 150.)),
+            on_screen(cx, &view, 0, (340., 230.)),
+        );
+        drag(cx, h, a, b);
+        let rect = view
+            .read_with(cx, |v, _| v.sign_dialog_rect())
+            .expect("the dialog opens");
+        let close = |a: f32, b: f32| (a - b).abs() < 1.;
+        assert!(close(rect[0], 100.) && close(rect[1], 150.), "{rect:?}");
+        assert!(close(rect[2], 340.) && close(rect[3], 230.), "{rect:?}");
+        assert_eq!(view.read_with(cx, |v, _| v.ann.tool), Tool::Select);
+        // Escape: no dialog, nothing pending.
+        keys(cx, h, "escape");
+        assert!(view.read_with(cx, |v, _| v.sign_dialog_rect().is_none()));
+        // A click makes a box of the usual size around it.
+        use_tool(cx, h, &view, Tool::DigitalId);
+        let at = on_screen(cx, &view, 0, (300., 300.));
+        click(cx, h, at);
+        let rect = view.read_with(cx, |v, _| v.sign_dialog_rect()).unwrap();
+        assert!(
+            close(rect[2] - rect[0], 220.) && close(rect[3] - rect[1], 66.),
+            "{rect:?}"
+        );
+        assert!(close((rect[0] + rect[2]) / 2., 300.));
+        assert!(
+            view.read_with(cx, |v, _| v.items_len()) == 0,
+            "no item placed"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn signing_with_a_digital_id_saves_a_valid_signature(cx: &mut TestAppContext) {
+        let original = sample_pdf();
+        let (h, view) = open(cx, original.clone());
+        let id = digital_id(cx, "Sam Signer");
+        // Something added first: it's saved, then signed with the rest.
+        let tick = Item::new(0, Kind::Tick, (100., 100.), 20.);
+        cx.update(|cx| view.update(cx, |v, cx| v.add_item(tick.clone(), cx)));
+        use_tool(cx, h, &view, Tool::DigitalId);
+        let at = on_screen(cx, &view, 0, (300., 300.));
+        click(cx, h, at);
+        // A wrong password says so, and nothing is signed.
+        cx.update_window(h, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.fill_sign_dialog("wrong", false, false, window, cx)
+            })
+        })
+        .unwrap();
+        cx.update(|cx| view.update(cx, |v, cx| v.sign_now(false, cx)));
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.sign_dialog_error().as_deref(),
+                Some("That password isn't right for this Digital ID.")
+            );
+            assert!(!v.signing_pending());
+        });
+        let asked = Rc::new(Cell::new(None));
+        let seen = asked.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&view, move |_, ev: &PdfEvent, _| {
+                if let PdfEvent::Sign { save_as } = ev {
+                    seen.set(Some(*save_as));
+                }
+            })
+        });
+        cx.update_window(h, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.fill_sign_dialog("password1", false, true, window, cx)
+            })
+        })
+        .unwrap();
+        cx.update(|cx| view.update(cx, |v, cx| v.sign_now(false, cx)));
+        assert_eq!(asked.get(), Some(false), "the tab is asked to save");
+        assert!(view.read_with(cx, |v, _| v.signing_pending()));
+        // Remembered until quitting.
+        let fp = id.fingerprint().to_string();
+        assert!(cx.update(|cx| {
+            cx.global::<crate::state::AppState>()
+                .unlocked
+                .contains_key(&fp)
+        }));
+
+        // The save signs.
+        let bytes = cx.update(|cx| view.update(cx, |v, cx| v.bytes_to_save(cx).unwrap()));
+        assert!(bytes.starts_with(&original));
+        cx.update(|cx| view.update(cx, |v, cx| v.mark_saved(bytes.clone(), cx)));
+        frames(cx, h);
+        let doc = Document::open(Arc::new(bytes.clone()), "").unwrap();
+        let sigs = doc.signatures(&bytes);
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].check, mdedit_core::pdf::Check::Valid);
+        assert_eq!(
+            doc.items(),
+            std::slice::from_ref(&tick),
+            "the tick, signed along"
+        );
+        view.read_with(cx, |v, _| {
+            assert!(!v.is_dirty());
+            assert!(!v.signing_pending());
+            assert_eq!(v.signatures().len(), 1);
+        });
+        // One's own ID is trusted: the bar is green.
+        assert_eq!(
+            status(cx, &view),
+            Status::Good {
+                trusted: true,
+                changed: false
+            }
+        );
+        assert_eq!(items(cx, &view), [tick], "read back as an item");
+    }
+
+    #[gpui_kit::test]
+    fn locking_when_signing_locks_the_tools(cx: &mut TestAppContext) {
+        let (h, view) = open(cx, sample_pdf());
+        digital_id(cx, "Lock Smith");
+        use_tool(cx, h, &view, Tool::DigitalId);
+        let at = on_screen(cx, &view, 0, (300., 300.));
+        click(cx, h, at);
+        cx.update_window(h, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.fill_sign_dialog("password1", true, false, window, cx)
+            })
+        })
+        .unwrap();
+        cx.update(|cx| view.update(cx, |v, cx| v.sign_now(false, cx)));
+        let bytes = cx.update(|cx| view.update(cx, |v, cx| v.bytes_to_save(cx).unwrap()));
+        cx.update(|cx| view.update(cx, |v, cx| v.mark_saved(bytes, cx)));
+        frames(cx, h);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.certified(), Some(1));
+            assert_eq!(v.tools_blocked(), Some("The signer locked this document"));
+        });
+        // Not remembered: asked for again next time.
+        assert!(cx.update(|cx| cx.global::<crate::state::AppState>().unlocked.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn without_a_digital_id_the_dialog_offers_to_set_one_up(cx: &mut TestAppContext) {
+        let (h, view) = open(cx, sample_pdf());
+        let dir = std::env::temp_dir().join(format!("mdedit-test-noids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        cx.update(|cx| crate::state::AppState::set_ids_dir(cx, dir));
+        use_tool(cx, h, &view, Tool::DigitalId);
+        let at = on_screen(cx, &view, 0, (300., 300.));
+        click(cx, h, at);
+        assert!(view.read_with(cx, |v, _| v.sign_dialog_rect().is_some()));
+        cx.update(|cx| view.update(cx, |v, cx| v.sign_now(false, cx)));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.sign_dialog_error()).as_deref(),
+            Some("Add a Digital ID to sign with first.")
+        );
     }
 
     #[test]

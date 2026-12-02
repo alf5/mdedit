@@ -10,12 +10,17 @@ use mdedit_core::prefs::{Mode, Prefs, Style};
 use mdedit_core::themes::{self, Palette};
 
 use crate::actions::{PrefsChanged, SetTheme};
+use crate::digital_ids::IdsPanel;
 use crate::editor::style::hsla;
 use crate::state::AppState;
 use crate::theme::{MONO_FONT, SERIF_FONT, UI_FONT};
 
 pub struct SettingsPage {
     focus: FocusHandle,
+    ids: Entity<IdsPanel>,
+    scroll: ScrollHandle,
+    /// Scroll to the Digital IDs once they're laid out.
+    show_ids: bool,
 }
 
 impl Focusable for SettingsPage {
@@ -36,7 +41,16 @@ impl SettingsPage {
         cx.observe_global::<AppState>(|_, cx| cx.notify()).detach();
         SettingsPage {
             focus: cx.focus_handle(),
+            ids: cx.new(IdsPanel::new),
+            scroll: ScrollHandle::new(),
+            show_ids: false,
         }
+    }
+
+    /// Bring the Digital IDs into view.
+    pub fn show_ids(&mut self, cx: &mut Context<Self>) {
+        self.show_ids = true;
+        cx.notify();
     }
 
     fn section(title: &'static str, hint: &'static str, cx: &App) -> Div {
@@ -223,6 +237,29 @@ impl Render for SettingsPage {
             }
         }
 
+        // Where the Digital IDs section is, to scroll it into view when
+        // they were asked for.
+        let page = cx.entity().downgrade();
+        let scroll = self.scroll.clone();
+        let ids_marker = canvas(
+            move |bounds, window, cx| {
+                page.update(cx, |p, _| {
+                    if std::mem::take(&mut p.show_ids) {
+                        let top = scroll.bounds().top();
+                        let offset = scroll.offset();
+                        // Its place in the content, less the heading above.
+                        let y = bounds.top() - top - offset.y - px(72.);
+                        scroll.set_offset(point(offset.x, -y.max(px(0.))));
+                        // Too late for this frame: show it in the next.
+                        window.request_animation_frame();
+                    }
+                })
+                .ok();
+            },
+            |_, _, _, _| {},
+        )
+        .w_full()
+        .h(px(0.));
         let size = prefs.font_size;
         let mode = prefs.mode;
         let column = prefs.reading_width.is_some();
@@ -231,6 +268,7 @@ impl Render for SettingsPage {
             .track_focus(&self.focus)
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .child(
                 div()
                     .max_w(px(920.))
@@ -417,6 +455,15 @@ impl Render for SettingsPage {
                                     .text_color(muted)
                                     .child("Right-click an underlined word for suggestions, or to add it to your dictionary."),
                             ),
+                    )
+                    .child(
+                        Self::section(
+                            "Digital IDs",
+                            "For signing PDFs. Each is kept in mdedit's settings folder, locked with its own password.",
+                            cx,
+                        )
+                        .child(ids_marker)
+                        .child(self.ids.clone()),
                     )
                     .child(
                         Self::section("About", "", cx).child(

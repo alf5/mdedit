@@ -50,7 +50,12 @@ impl Signed {
 
 /// Is the Digital ID with this fingerprint trusted?
 fn trusted(cx: &App, fingerprint: &str) -> bool {
-    AppState::try_prefs(cx).is_some_and(|p| p.trusted_ids.iter().any(|f| f == fingerprint))
+    AppState::is_trusted(cx, fingerprint)
+}
+
+/// Is it one of the person's own?
+fn own(cx: &App, fingerprint: &str) -> bool {
+    AppState::ids(cx).is_some_and(|s| s.list().iter().any(|i| i.fingerprint() == fingerprint))
 }
 
 /// "A", "A and B", "A, B and 2 others".
@@ -525,6 +530,8 @@ impl Render for SignatureList {
                 .as_ref()
                 .is_some_and(|sg| trusted(cx, &sg.fingerprint));
             let fingerprint = s.signer.as_ref().map(|sg| sg.fingerprint.clone());
+            let mine = fingerprint.as_deref().is_some_and(|f| own(cx, f));
+            let fingerprint = fingerprint.filter(|_| !mine);
             let pdf_view = pdf.clone();
             let pdf_trust = pdf.clone();
             let showing = viewing == Some(i);
@@ -553,6 +560,14 @@ impl Render for SignatureList {
                                 })
                             }),
                     )
+                    .when(mine, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("One of your Digital IDs"),
+                        )
+                    })
                     .when_some(fingerprint, |d, fp| {
                         d.child(
                             Button::new(("pdf-sig-trust", i))

@@ -974,9 +974,11 @@ impl Workspace {
 
     fn disk_changed(&mut self, path: &Path, cx: &mut Context<Self>) {
         if let Some(doc) = self.find_path(path, cx) {
-            // A PDF tab can't have changes of its own: show the new file
-            // rather than asking (a LaTeX build rewriting its output, say).
+            // A PDF tab without additions of its own has nothing to lose:
+            // show the new file rather than asking (a LaTeX build rewriting
+            // its output, say). With additions, it asks like any other.
             if doc.read(cx).pdf().is_some()
+                && !doc.read(cx).is_dirty()
                 && let Ok(file) = project::read_any(path)
             {
                 self.stamp(&file);
@@ -2757,7 +2759,6 @@ mod tests {
         assert_eq!(pdf.read_with(cx, |p, _| p.page_count()), Some(3));
         let status = doc.read_with(cx, |d, cx| d.status(cx));
         assert!(status.iter().any(|s| s == "3 pages"), "{status:?}");
-        assert!(!doc.read_with(cx, |d, _| d.can_save()));
 
         // Rewritten on disk (a build, say): shown at once, no question.
         let mut bigger = crate::pdf_view::tests::sample_pdf();
@@ -2768,6 +2769,41 @@ mod tests {
         cx.run_until_parked();
         assert!(!doc.read_with(cx, |d, _| d.stale), "no banner for a viewer");
         assert_eq!(pdf.read_with(cx, |p, _| p.byte_len()), bigger.len());
+
+        // Added to: modified, and saving writes the addition into the file.
+        use mdedit_core::pdf::{Document, Item, Kind};
+        pdf.update(cx, |p, cx| {
+            p.add_item(Item::new(0, Kind::Tick, (100., 100.), 16.), cx)
+        });
+        cx.run_until_parked();
+        assert!(doc.read_with(cx, |d, _| d.is_dirty() && d.can_save()));
+        cx.update_window(h, |_, window, cx| {
+            ws.update(cx, |ws, cx| ws.save(&Save, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!doc.read_with(cx, |d, _| d.is_dirty()));
+        let on_disk = std::fs::read(&path).unwrap();
+        assert!(on_disk.starts_with(&bigger));
+        let saved = Document::open(std::sync::Arc::new(on_disk), "").unwrap();
+        assert_eq!(saved.items().len(), 1);
+        // Its own write isn't news.
+        watch.check_all();
+        cx.run_until_parked();
+        assert!(!doc.read_with(cx, |d, _| d.stale));
+
+        // Changed on disk while it has additions: it asks, as any tab would.
+        pdf.update(cx, |p, cx| {
+            p.add_item(Item::new(0, Kind::Cross, (200., 100.), 16.), cx)
+        });
+        std::fs::write(&path, crate::pdf_view::tests::sample_pdf()).unwrap();
+        watch.check_all();
+        cx.run_until_parked();
+        assert!(
+            doc.read_with(cx, |d, _| d.stale),
+            "the banner, not a reload"
+        );
+        assert_eq!(pdf.read_with(cx, |p, _| p.items_len()), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

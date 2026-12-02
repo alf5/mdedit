@@ -182,10 +182,12 @@ impl DocView {
             }
             Content::Pdf(bytes) => {
                 let pdf = cx.new(|cx| PdfView::new(bytes, window, cx));
-                doc._subs.push(cx.subscribe(&pdf, |_, _, _: &PdfEvent, cx| {
-                    cx.emit(DocEvent::Changed);
-                    cx.notify();
-                }));
+                doc._subs
+                    .push(cx.subscribe(&pdf, |this, pdf, _: &PdfEvent, cx| {
+                        this.dirty = pdf.read(cx).is_dirty();
+                        cx.emit(DocEvent::Changed);
+                        cx.notify();
+                    }));
                 Body::Pdf(pdf)
             }
             Content::Oversized => Body::Oversized { size: file.size },
@@ -200,9 +202,9 @@ impl DocView {
         }
     }
 
-    /// A PDF changed on disk. A viewer has nothing to lose, so it just
-    /// shows the new file, keeping its place; false if this isn't a PDF tab
-    /// or the file isn't a PDF any more.
+    /// A PDF changed on disk. Without additions of its own the tab has
+    /// nothing to lose, so it just shows the new file, keeping its place;
+    /// false if this isn't a PDF tab or the file isn't a PDF any more.
     pub fn reload_pdf(&mut self, file: AnyFile, cx: &mut Context<Self>) -> bool {
         let (Body::Pdf(pdf), Content::Pdf(bytes)) = (&self.body, file.content) else {
             return false;
@@ -348,6 +350,7 @@ impl DocView {
     pub fn disk_bytes(&self, cx: &App) -> Option<Vec<u8>> {
         match &self.body {
             Body::Hex(hex) => Some(hex.read(cx).doc.bytes().to_vec()),
+            Body::Pdf(pdf) => Some(pdf.read(cx).bytes().to_vec()),
             _ => self.current_text(cx).map(String::into_bytes),
         }
     }
@@ -552,7 +555,7 @@ impl DocView {
     pub fn can_save(&self) -> bool {
         matches!(
             self.body,
-            Body::Text { .. } | Body::Markdown { .. } | Body::Hex(_)
+            Body::Text { .. } | Body::Markdown { .. } | Body::Hex(_) | Body::Pdf(_)
         )
     }
 
@@ -575,6 +578,11 @@ impl DocView {
                 let bytes = hex.read(cx).doc.bytes().to_vec();
                 std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
                 hex.update(cx, |h, _| h.mark_saved());
+            }
+            Body::Pdf(pdf) => {
+                let bytes = pdf.update(cx, |p, cx| p.bytes_to_save(cx))?;
+                std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
+                pdf.update(cx, |p, cx| p.mark_saved(bytes, cx));
             }
             _ => return Err("This tab has nothing to save.".into()),
         }

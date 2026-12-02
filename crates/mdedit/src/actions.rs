@@ -294,6 +294,10 @@ pub fn bind_keys(cx: &mut App) {
         ("secondary-shift-=", Box::new(PdfZoomIn)),
         ("secondary--", Box::new(PdfZoomOut)),
         ("secondary-0", Box::new(PdfFitWidth)),
+        ("secondary-z", Box::new(Undo)),
+        ("secondary-shift-z", Box::new(Redo)),
+        ("delete", Box::new(Delete)),
+        ("backspace", Box::new(Backspace)),
     ] {
         bind_boxed(cx, keys, action, pdf);
     }
@@ -303,6 +307,7 @@ pub fn bind_keys(cx: &mut App) {
     } else {
         bind(cx, "ctrl-home", DocStart, pdf);
         bind(cx, "ctrl-end", DocEnd, pdf);
+        bind(cx, "ctrl-y", Redo, pdf);
     }
 
     let hex = Some("HexView");

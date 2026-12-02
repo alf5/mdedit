@@ -26,8 +26,17 @@ use hayro::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier};
 use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::{LoadPdfError, Pdf};
 use hayro::kurbo::{Affine, BezPath, Point, Shape as _};
+use hayro::vello_cpu::color::AlphaColor;
+use hayro::vello_cpu::color::Srgb;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
+
+mod annot;
+mod write;
+
+pub use annot::{
+    Editable, Item, Kind, MAX_SIZE, MIN_SIZE, SaveError, check, flatten, save, text_width,
+};
 
 /// The largest side of a drawn page, in pixels. Past this a page costs more
 /// memory than any screen can show.
@@ -138,6 +147,12 @@ impl Document {
     /// Draw page `index` at `scale` pixels per point, on white. The scale is
     /// lowered if the result would pass [`MAX_PIXELS`] on either side.
     pub fn render(&self, index: usize, scale: f32) -> Option<Bitmap> {
+        self.draw(index, scale, WHITE)
+    }
+
+    /// Draw page `index` on `bg`. Premultiplied, which only matters when the
+    /// background isn't opaque.
+    fn draw(&self, index: usize, scale: f32, bg: AlphaColor<Srgb>) -> Option<Bitmap> {
         let page = self.page(index)?;
         let (w, h) = page.render_dimensions();
         let scale = scale.min(MAX_PIXELS / w.max(h).max(1.)).max(0.01);
@@ -149,11 +164,10 @@ impl Document {
             &PixmapSettings {
                 x_scale: scale,
                 y_scale: scale,
-                bg_color: WHITE,
+                bg_color: bg,
             },
         );
         let (width, height) = (pixmap.width() as u32, pixmap.height() as u32);
-        // Drawn on opaque white, so premultiplied and straight are the same.
         let rgba = pixmap.data_as_u8_slice().to_vec();
         Some(Bitmap {
             width,

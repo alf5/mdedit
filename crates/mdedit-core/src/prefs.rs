@@ -101,6 +101,9 @@ pub struct Prefs {
     pub line_numbers: bool,
     /// The style's line height times this: 0.9 compact, 1.0, 1.15 relaxed.
     pub line_spacing: f32,
+    /// The signature drawn for signing PDFs, kept to sign with again: its
+    /// strokes, fitted to a box one unit high.
+    pub signature: Option<Vec<Vec<[f32; 2]>>>,
 }
 
 impl Default for Prefs {
@@ -121,6 +124,7 @@ impl Default for Prefs {
             dialect: "american".into(),
             line_numbers: false,
             line_spacing: 1.0,
+            signature: None,
         }
     }
 }

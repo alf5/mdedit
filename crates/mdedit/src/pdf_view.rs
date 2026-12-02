@@ -11,7 +11,8 @@
 //!
 //! Text can be selected (drag, double-click a word, triple-click a line,
 //! Shift+click to extend), copied and searched; links open in the browser
-//! or jump to their page.
+//! or jump to their page. Text, ticks, crosses and signatures can be added
+//! on top and saved into the file (see `annotate`).
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -31,6 +32,10 @@ use crate::actions::{
 };
 use crate::theme::UI_FONT;
 
+mod annotate;
+#[cfg(test)]
+pub use annotate::Tool;
+
 /// Space around the column and between pages, in pixels.
 const MARGIN: f32 = 16.;
 const GAP: f32 = 12.;
@@ -49,7 +54,8 @@ const MAX_DRAWING: usize = 3;
 const LINE_STEP: f32 = 48.;
 
 pub enum PdfEvent {
-    /// Loaded, reloaded or failed: the status bar's facts changed.
+    /// Loaded, reloaded, failed or added to: the status bar's facts or the
+    /// tab's modified mark changed.
     Changed,
 }
 
@@ -217,6 +223,8 @@ impl Layout {
 }
 
 pub struct PdfView {
+    /// The file as on disk. What is drawn may lack the items mdedit added,
+    /// which are drawn separately while they can be changed.
     bytes: Arc<Vec<u8>>,
     load: Load,
     /// Bumped when the document is replaced, so late results for the old
@@ -248,6 +256,10 @@ pub struct PdfView {
     page_input: Entity<InputState>,
     /// The page the toolbar says is current.
     current_page: usize,
+    /// Bumped for each document opened in the background to replace the
+    /// one shown, so only the latest is shown.
+    opening: u64,
+    ann: annotate::Annotations,
     _subs: Vec<Subscription>,
 }
 
@@ -321,6 +333,8 @@ impl PdfView {
             find: None,
             page_input,
             current_page: 0,
+            opening: 0,
+            ann: annotate::Annotations::new(),
             _subs: subs,
         };
         view.open("", cx);
@@ -335,7 +349,7 @@ impl PdfView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { Document::open(bytes, &password) })
+                .spawn(async move { Document::open_editable(bytes, &password) })
                 .await;
             this.update(cx, |this, cx| {
                 if this.generation != generation {
@@ -343,7 +357,10 @@ impl PdfView {
                 }
                 let retried = matches!(this.load, Load::Password { .. });
                 this.load = match result {
-                    Ok(doc) => Load::Ready(Arc::new(doc)),
+                    Ok(opened) => {
+                        this.ann.load(opened.items, opened.saveable);
+                        Load::Ready(Arc::new(opened.doc))
+                    }
                     Err(OpenError::Password) => Load::Password { wrong: retried },
                     Err(OpenError::Invalid) => {
                         Load::Failed("This PDF couldn't be read: it may be damaged.".into())
@@ -366,38 +383,71 @@ impl PdfView {
         self.open(&password, cx);
     }
 
+    /// Draw the pages from `bytes` instead, keeping the place, the zoom and
+    /// the items (the same file with its items made permanent, say).
+    fn redraw(&mut self, bytes: Arc<Vec<u8>>, cx: &mut Context<Self>) {
+        self.opening += 1;
+        let opening = self.opening;
+        let password = self.password.read(cx).value().to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { Document::open_editable(bytes, &password) })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Ok(opened) = result
+                    && this.opening == opening
+                {
+                    this.show_document(opened.doc, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Draw `doc` from now on, letting go of everything read from the last.
+    fn show_document(&mut self, doc: Document, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.load = Load::Ready(Arc::new(doc));
+        self.to_drop
+            .extend(self.drawn.drain().map(|(_, d)| d.image));
+        self.drawing.clear();
+        self.texts.clear();
+        self.links.clear();
+        self.reading.clear();
+        self.selection = None;
+        if let Some(q) = self.find.as_ref().map(|f| f.query.clone()) {
+            self.set_query(q, cx);
+        }
+        cx.emit(PdfEvent::Changed);
+        cx.notify();
+    }
+
     /// The file changed on disk: show the new one where the old one was.
     /// A file caught half-written fails to open; the old one stays until
     /// the next change.
     pub fn reload(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         let bytes = Arc::new(bytes);
-        let generation = self.generation + 1;
+        self.opening += 1;
+        let opening = self.opening;
         let password = self.password.read(cx).value().to_string();
-        let opening = bytes.clone();
+        let reading = bytes.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { Document::open(opening, &password) })
+                .spawn(async move { Document::open_editable(reading, &password) })
                 .await;
             this.update(cx, |this, cx| {
-                let Ok(doc) = result else {
+                let Ok(opened) = result else {
                     return;
                 };
-                this.generation = generation;
-                this.bytes = bytes;
-                this.load = Load::Ready(Arc::new(doc));
-                this.to_drop
-                    .extend(this.drawn.drain().map(|(_, d)| d.image));
-                this.drawing.clear();
-                this.texts.clear();
-                this.links.clear();
-                this.reading.clear();
-                this.selection = None;
-                if let Some(q) = this.find.as_ref().map(|f| f.query.clone()) {
-                    this.set_query(q, cx);
+                if this.opening != opening {
+                    return;
                 }
-                cx.emit(PdfEvent::Changed);
-                cx.notify();
+                this.bytes = bytes;
+                this.ann.load(opened.items, opened.saveable);
+                this.show_document(opened.doc, cx);
             })
             .ok();
         })
@@ -417,6 +467,11 @@ impl PdfView {
 
     pub fn byte_len(&self) -> usize {
         self.bytes.len()
+    }
+
+    /// The file as last read or saved.
+    pub fn bytes(&self) -> &Arc<Vec<u8>> {
+        &self.bytes
     }
 
     /// Pixels per point for `zoom` in the current viewport.
@@ -674,6 +729,16 @@ impl PdfView {
     }
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.items_mouse_down(ev, window, cx) {
+            if self.typing(cx, window) {
+                // Keep the focus in the text being typed: the view would
+                // take it back once this press reaches it.
+                window.prevent_default();
+            } else {
+                self.focus.focus(window, cx);
+            }
+            return;
+        }
         self.focus.focus(window, cx);
         let Some(layout) = self.layout() else {
             return;
@@ -731,6 +796,9 @@ impl PdfView {
     }
 
     fn mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.items_mouse_move(ev, cx) {
+            return;
+        }
         if !self.selecting || ev.pressed_button != Some(MouseButton::Left) {
             return;
         }
@@ -762,6 +830,9 @@ impl PdfView {
     }
 
     fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.items_mouse_up(cx) {
+            return;
+        }
         if !self.selecting {
             return;
         }
@@ -775,6 +846,11 @@ impl PdfView {
             self.selection = None;
         }
         cx.notify();
+    }
+
+    /// Is text being typed into an item, which then has the focus?
+    fn typing(&self, cx: &App, window: &Window) -> bool {
+        self.ann.is_typing(cx, window)
     }
 
     fn follow(&mut self, target: LinkTarget, cx: &mut Context<Self>) {
@@ -863,6 +939,9 @@ impl PdfView {
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_items(window, cx) {
+            return;
+        }
         if self.find.is_some() {
             self.close_find(&CloseFind, window, cx);
         } else if self.selection.take().is_some() {
@@ -1081,8 +1160,6 @@ impl PdfView {
     // ---------- rendering ----------
 
     fn render_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (border, muted) = (theme.border, theme.muted_foreground);
         let count = self.page_count().unwrap_or(0);
         let fit = self.zoom == Zoom::FitWidth;
         let percent = self
@@ -1097,6 +1174,9 @@ impl PdfView {
             self.page_input
                 .update(cx, |i, cx| i.set_value(shown, window, cx));
         }
+        let tools = self.render_tools(cx);
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
         div()
             .flex()
             .flex_none()
@@ -1147,6 +1227,8 @@ impl PdfView {
                     .on_click(cx.listener(|this, _, _, cx| this.set_zoom(Zoom::FitWidth, cx))),
             )
             .child(div().flex_1())
+            .children(tools)
+            .child(div().w(px(8.)))
             .child(
                 Button::new("pdf-find")
                     .xsmall()
@@ -1260,7 +1342,13 @@ impl PdfView {
         }
     }
 
-    fn render_page(&self, page: usize, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
+    fn render_page(
+        &self,
+        page: usize,
+        layout: &Layout,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let (selection_bg, match_bg, current_bg) = (
             theme.primary.opacity(0.28),
@@ -1286,7 +1374,13 @@ impl PdfView {
             .h(px(h))
             .bg(gpui_kit::white())
             .shadow_md()
-            .cursor_text()
+            .map(|d| {
+                if self.placing() {
+                    d.cursor_crosshair()
+                } else {
+                    d.cursor_text()
+                }
+            })
             .when_some(self.drawn.get(&page), |d, drawn| {
                 d.child(img(drawn.image.clone()).absolute().size_full())
             });
@@ -1332,7 +1426,8 @@ impl PdfView {
                 );
             }
         }
-        el.into_any_element()
+        el.children(self.render_items(page, layout, window, cx))
+            .into_any_element()
     }
 
     fn render_message(&self, message: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -1415,6 +1510,10 @@ impl Render for PdfView {
             .on_action(cx.listener(Self::find_next))
             .on_action(cx.listener(Self::find_previous))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(Self::on_delete))
+            .on_action(cx.listener(Self::on_backspace))
             .size_full()
             .flex()
             .flex_col();
@@ -1445,9 +1544,14 @@ impl Render for PdfView {
         let near = visible.start.saturating_sub(1)..(visible.end + 1).min(layout.tops.len());
         self.fetch(&layout, near.clone(), window, cx);
 
-        let pages: Vec<AnyElement> = near.map(|p| self.render_page(p, &layout, cx)).collect();
+        self.prepare_items(&layout, near.clone(), window);
+        let pages: Vec<AnyElement> = near
+            .map(|p| self.render_page(p, &layout, window, cx))
+            .collect();
         let toolbar = self.render_toolbar(window, cx);
         let find = self.render_find(cx);
+        let pad = self.render_pad(cx);
+        let confirm = self.render_confirm(cx);
         let this = cx.entity();
         let measure = canvas(
             move |bounds, _, cx| {
@@ -1493,7 +1597,9 @@ impl Render for PdfView {
                 .scrollbar(&self.scroll, ScrollbarAxis::Both)
                 .when_some(find, |d, bar| {
                     d.child(div().absolute().top(px(12.)).right(px(28.)).child(bar))
-                }),
+                })
+                .children(pad)
+                .children(confirm),
         )
     }
 }
@@ -1506,9 +1612,12 @@ pub(crate) mod tests {
         Pixels, Point, TestAppContext, WindowBounds, WindowOptions, point, px, size,
     };
 
-    use super::{GAP, LINE_STEP, Load, PdfView, Pos, Selection, Zoom};
+    use super::annotate::TURN_OUT;
+    use super::{GAP, LINE_STEP, Load, PdfView, Pos, Selection, Tool, Zoom};
+    use mdedit_core::pdf::{Document, Item, Kind};
     use pdf_writer::types::{ActionType, AnnotationType};
     use pdf_writer::{Content, Finish, Name, Pdf, Rect as PRect, Ref, Str};
+    use std::sync::Arc;
 
     /// Three US Letter pages, each with a line of Helvetica: "Page one
     /// alpha", "Page two beta", "Page three gamma". Page one also has a
@@ -1646,6 +1755,54 @@ pub(crate) mod tests {
                     px(l.tops[page] + (r.y0 + r.y1) / 2. * l.scale),
                 )
         })
+    }
+
+    /// Where point `(x, y)` of page `page` is on screen.
+    fn on_screen(
+        cx: &mut TestAppContext,
+        view: &Entity<PdfView>,
+        page: usize,
+        (x, y): (f32, f32),
+    ) -> Point<Pixels> {
+        view.read_with(cx, |v, _| {
+            let l = v.layout().unwrap();
+            let origin = v.scroll.bounds().origin + v.scroll.offset();
+            origin
+                + point(
+                    px(l.lefts[page] + x * l.scale),
+                    px(l.tops[page] + y * l.scale),
+                )
+        })
+    }
+
+    fn drag(cx: &mut TestAppContext, h: AnyWindowHandle, from: Point<Pixels>, to: Point<Pixels>) {
+        cx.update_window(h, |_, window, cx| {
+            window.pointer_down(from, MouseButton::Left, cx);
+            let mid = from + (to - from) / 2.;
+            window.pointer_move(mid, Some(MouseButton::Left), cx);
+            window.pointer_move(to, Some(MouseButton::Left), cx);
+            window.pointer_up(to, MouseButton::Left, cx);
+        })
+        .unwrap();
+        frames(cx, h);
+    }
+
+    fn click(cx: &mut TestAppContext, h: AnyWindowHandle, at: Point<Pixels>) {
+        cx.update_window(h, |_, window, cx| {
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.pointer_up(at, MouseButton::Left, cx);
+        })
+        .unwrap();
+        frames(cx, h);
+    }
+
+    fn use_tool(cx: &mut TestAppContext, h: AnyWindowHandle, view: &Entity<PdfView>, tool: Tool) {
+        cx.update(|cx| view.update(cx, |v, cx| v.set_tool(tool, cx)));
+        frames(cx, h);
+    }
+
+    fn items(cx: &mut TestAppContext, view: &Entity<PdfView>) -> Vec<Item> {
+        view.read_with(cx, |v, _| v.ann.items.clone())
     }
 
     fn scroll_y(cx: &mut TestAppContext, view: &Entity<PdfView>) -> f32 {
@@ -1907,6 +2064,257 @@ pub(crate) mod tests {
     fn a_damaged_file_says_so(cx: &mut TestAppContext) {
         let (_, view) = open(cx, b"%PDF-1.7\nnot really".to_vec());
         assert!(view.read_with(cx, |v, _| matches!(v.load, Load::Failed(_))));
+    }
+
+    #[gpui_kit::test]
+    fn a_tick_is_placed_moved_sized_turned_and_undone(cx: &mut TestAppContext) {
+        let (h, view) = open(cx, sample_pdf());
+        use_tool(cx, h, &view, Tool::Tick);
+        let at = on_screen(cx, &view, 0, (300., 400.));
+        click(cx, h, at);
+        let placed = items(cx, &view);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].kind, Kind::Tick);
+        assert!((placed[0].center[0] - 300.).abs() < 1. && (placed[0].center[1] - 400.).abs() < 1.);
+        view.read_with(cx, |v, _| {
+            assert!(v.is_dirty());
+            assert_eq!(v.ann.selected, Some(0));
+            assert!(v.selection.is_none(), "placing selects no text");
+        });
+        let scale = view.read_with(cx, |v, _| v.layout().unwrap().scale);
+
+        // Dragged by its middle.
+        drag(cx, h, at, at + point(px(60.), px(0.)));
+        let moved = items(cx, &view)[0].clone();
+        assert!(
+            (moved.center[0] - (300. + 60. / scale)).abs() < 0.5,
+            "{moved:?}"
+        );
+        assert_eq!(moved.size, placed[0].size);
+
+        // Sized by its bottom right corner, the top left staying put.
+        let corners = moved.corners();
+        let from = on_screen(cx, &view, 0, corners[2]);
+        drag(cx, h, from, from + point(px(30.), px(30.)));
+        let sized = items(cx, &view)[0].clone();
+        assert!(sized.size > moved.size + 10. / scale, "{sized:?}");
+        let (a, b) = (sized.corners()[0], corners[0]);
+        assert!((a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01);
+
+        // Turned by the handle above it, to face right: a quarter turn.
+        let handle = sized.turn_handle(TURN_OUT / scale);
+        let from = on_screen(cx, &view, 0, handle);
+        let right = on_screen(cx, &view, 0, (sized.center[0] + 40., sized.center[1]));
+        drag(cx, h, from, right);
+        assert_eq!(items(cx, &view)[0].rotation, 90.);
+
+        // Each drag is one undo step, back to where it was placed.
+        for _ in 0..3 {
+            keys(cx, h, "ctrl-z");
+        }
+        assert_eq!(items(cx, &view), placed);
+        keys(cx, h, "ctrl-z");
+        assert!(items(cx, &view).is_empty());
+        assert!(!view.read_with(cx, |v, _| v.is_dirty()));
+        keys(cx, h, "ctrl-shift-z");
+        assert_eq!(items(cx, &view), placed);
+    }
+
+    #[gpui_kit::test]
+    fn the_selected_item_can_be_deleted(cx: &mut TestAppContext) {
+        let (h, view) = open(cx, sample_pdf());
+        use_tool(cx, h, &view, Tool::Cross);
+        let at = on_screen(cx, &view, 0, (200., 300.));
+        click(cx, h, at);
+        let at = on_screen(cx, &view, 0, (260., 300.));
+        click(cx, h, at);
+        assert_eq!(items(cx, &view).len(), 2, "the tool stays ready");
+        keys(cx, h, "escape");
+        assert_eq!(view.read_with(cx, |v, _| v.ann.tool), Tool::Select);
+        let at = on_screen(cx, &view, 0, (200., 300.));
+        click(cx, h, at);
+        keys(cx, h, "delete");
+        let left = items(cx, &view);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].center, [260., 300.]);
+        keys(cx, h, "ctrl-z");
+        assert_eq!(items(cx, &view).len(), 2);
+        // A click on the page away from any item lets go of it.
+        let at = on_screen(cx, &view, 0, (260., 300.));
+        click(cx, h, at);
+        assert_eq!(view.read_with(cx, |v, _| v.ann.selected), Some(1));
+        let at = on_screen(cx, &view, 0, (400., 450.));
+        click(cx, h, at);
+        assert_eq!(view.read_with(cx, |v, _| v.ann.selected), None);
+    }
+
+    #[gpui_kit::test]
+    fn text_is_typed_where_the_page_is_clicked(cx: &mut TestAppContext) {
+        let (h, view) = open(cx, sample_pdf());
+        use_tool(cx, h, &view, Tool::Text);
+        let at = on_screen(cx, &view, 0, (100., 500.));
+        click(cx, h, at);
+        assert_eq!(view.read_with(cx, |v, _| v.editing()), Some(0));
+        cx.update_window(h, |_, window, cx| window.input("Approved", cx))
+            .unwrap();
+        frames(cx, h);
+        keys(cx, h, "enter");
+        let typed = items(cx, &view);
+        assert_eq!(typed.len(), 1);
+        assert_eq!(
+            typed[0].kind,
+            Kind::Text {
+                text: "Approved".into()
+            }
+        );
+        // It starts at the click, on its first line.
+        let left = typed[0].corners()[0];
+        assert!((left.0 - (100. - 0.1 * 14.)).abs() < 0.5, "{left:?}");
+        assert_eq!(view.read_with(cx, |v, _| v.editing()), None);
+        // Typing and placing were one step.
+        keys(cx, h, "ctrl-z");
+        assert!(items(cx, &view).is_empty());
+
+        // Text left empty doesn't stay.
+        let at = on_screen(cx, &view, 0, (100., 400.));
+        click(cx, h, at);
+        assert_eq!(items(cx, &view).len(), 1);
+        assert_eq!(view.read_with(cx, |v, _| v.editing()), Some(0));
+        keys(cx, h, "escape");
+        assert!(items(cx, &view).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_signature_is_drawn_once_and_signed_with(cx: &mut TestAppContext) {
+        let (h, view) = open(cx, sample_pdf());
+        use_tool(cx, h, &view, Tool::Sign);
+        let area = view
+            .read_with(cx, |v, _| v.pad_area())
+            .expect("no signature yet: the pad opens");
+        let at = |x: f32, y: f32| area.origin + point(px(x), px(y));
+        cx.update_window(h, |_, window, cx| {
+            window.pointer_down(at(40., 120.), MouseButton::Left, cx);
+            window.pointer_move(at(120., 40.), Some(MouseButton::Left), cx);
+            window.pointer_move(at(200., 130.), Some(MouseButton::Left), cx);
+            window.pointer_move(at(300., 60.), Some(MouseButton::Left), cx);
+            window.pointer_up(at(300., 60.), MouseButton::Left, cx);
+        })
+        .unwrap();
+        frames(cx, h);
+        cx.update_window(h, |_, window, cx| {
+            view.update(cx, |v, cx| v.pad_done(window, cx))
+        })
+        .unwrap();
+        frames(cx, h);
+        let kept = cx.update(|cx| crate::state::AppState::prefs(cx).signature.clone());
+        let strokes = kept.expect("kept to sign with again");
+        assert_eq!(strokes.len(), 1);
+        assert_eq!(strokes[0].len(), 4);
+        assert!(view.read_with(cx, |v, _| v.pad_area().is_none()));
+        let at = on_screen(cx, &view, 0, (300., 300.));
+        click(cx, h, at);
+        let signed = items(cx, &view);
+        assert_eq!(signed.len(), 1);
+        assert_eq!(signed[0].kind, Kind::Signature { strokes });
+        // Wider than tall, like what was drawn.
+        let (w, h_) = signed[0].box_size();
+        assert!(w > 2. * h_, "{w} x {h_}");
+        // Drawn over the page.
+        assert_eq!(view.read_with(cx, |v, _| v.ann_previews()), 1);
+    }
+
+    #[gpui_kit::test]
+    fn saved_items_open_again_as_items(cx: &mut TestAppContext) {
+        let (h, view) = open(cx, sample_pdf());
+        let tick = Item::new(0, Kind::Tick, (100., 100.), 20.);
+        let mut text = Item::new(
+            1,
+            Kind::Text {
+                text: "Paid".into(),
+            },
+            (300., 300.),
+            18.,
+        );
+        text.rotation = 30.;
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.add_item(tick.clone(), cx);
+                v.add_item(text.clone(), cx);
+            })
+        });
+        let bytes = cx.update(|cx| view.update(cx, |v, cx| v.bytes_to_save(cx).unwrap()));
+        cx.update(|cx| view.update(cx, |v, cx| v.mark_saved(bytes.clone(), cx)));
+        assert!(!view.read_with(cx, |v, _| v.is_dirty()));
+        assert!(bytes.starts_with(&sample_pdf()), "appended, not rewritten");
+        // In the file, for every viewer.
+        let doc = Document::open(Arc::new(bytes.clone()), "").unwrap();
+        assert_eq!(doc.items(), [tick.clone(), text.clone()]);
+
+        let (h2, again) = open(cx, bytes);
+        assert_eq!(items(cx, &again), [tick, text]);
+        again.read_with(cx, |v, _| {
+            assert!(!v.is_dirty());
+            // Drawn as items, not also as part of the page.
+            assert!(v.document().unwrap().items().is_empty());
+        });
+        let _ = (h, h2);
+    }
+
+    #[gpui_kit::test]
+    fn making_items_permanent_draws_them_into_the_page(cx: &mut TestAppContext) {
+        let (h, view) = open(cx, sample_pdf());
+        let tick = Item::new(0, Kind::Tick, (100., 300.), 20.);
+        let text = Item::new(
+            0,
+            Kind::Text {
+                text: "Received".into(),
+            },
+            (300., 300.),
+            16.,
+        );
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.add_item(tick.clone(), cx);
+                v.add_item(text.clone(), cx);
+                v.ask_permanent(cx);
+            })
+        });
+        frames(cx, h);
+        assert!(view.read_with(cx, |v, _| v.ann.confirming), "it asks first");
+        keys(cx, h, "escape");
+        assert!(!view.read_with(cx, |v, _| v.ann.confirming));
+        assert_eq!(items(cx, &view).len(), 2, "and asking changes nothing");
+
+        cx.update(|cx| view.update(cx, |v, cx| v.make_permanent(cx)));
+        frames(cx, h);
+        let page_text = |cx: &mut TestAppContext| {
+            view.read_with(cx, |v, _| {
+                let t = &v.texts[&0];
+                t.text_of(0..t.glyphs.len())
+            })
+        };
+        view.read_with(cx, |v, _| {
+            assert!(v.ann.items.is_empty(), "no longer items");
+            assert!(v.is_dirty(), "until saved");
+        });
+        assert!(page_text(cx).contains("Received"), "part of the page now");
+
+        // Undone, they are items again and the page is as it was.
+        keys(cx, h, "ctrl-z");
+        assert_eq!(items(cx, &view), [tick.clone(), text.clone()]);
+        assert!(!page_text(cx).contains("Received"));
+        keys(cx, h, "ctrl-shift-z");
+        assert!(items(cx, &view).is_empty());
+
+        // Saved: appended to the original, with nothing left to edit.
+        let bytes = cx.update(|cx| view.update(cx, |v, cx| v.bytes_to_save(cx).unwrap()));
+        cx.update(|cx| view.update(cx, |v, cx| v.mark_saved(bytes.clone(), cx)));
+        assert!(!view.read_with(cx, |v, _| v.is_dirty()));
+        assert!(bytes.starts_with(&sample_pdf()));
+        let doc = Document::open(Arc::new(bytes), "").unwrap();
+        assert!(doc.items().is_empty());
+        let t = doc.text(0);
+        assert!(t.text_of(0..t.glyphs.len()).contains("Received"));
     }
 
     #[test]

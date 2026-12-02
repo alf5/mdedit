@@ -49,13 +49,12 @@ fn is_public(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_public(IpAddr::V4(v4));
             }
-            let first = v6.segments()[0];
-            !(v6.is_unspecified()
-                || v6.is_loopback()
-                || v6.is_multicast()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80
-                || (first == 0x2001 && v6.segments()[1] == 0x0db8))
+            // Only global unicast (2000::/3), less the ranges that are for
+            // documentation or that carry an IPv4 address inside (6to4,
+            // Teredo), which could lead to a private one. NAT64, fc00::/7,
+            // fe80::/10, fec0::/10, ::1 and the like all lie outside it.
+            let [a, b, ..] = v6.segments();
+            (a & 0xe000) == 0x2000 && a != 0x2002 && !(a == 0x2001 && (b == 0 || b == 0x0db8))
         }
     }
 }
@@ -202,10 +201,23 @@ mod tests {
             "fd00::1",
             "::ffff:192.168.1.1",
             "2001:db8::1",
+            "::192.168.1.1",
+            "64:ff9b::a00:1",
+            "64:ff9b:1::a00:1",
+            "2002:c0a8:101::1",
+            "2001:0:4136:e378::1",
+            "fec0::1",
+            "ff02::1",
+            "::",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["8.8.8.8", "192.229.211.108", "2606:4700::1111"] {
+        for ip in [
+            "8.8.8.8",
+            "192.229.211.108",
+            "2606:4700::1111",
+            "2a00:1450:4001::64",
+        ] {
             assert!(is_public(ip.parse().unwrap()), "{ip}");
         }
     }

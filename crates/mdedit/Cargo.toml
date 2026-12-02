@@ -29,12 +29,15 @@ two-face = { version = "0.4.5", default-features = false, features = ["syntect-f
 tempfile = "3"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 hayro = "0.9"
+# Hands drawn PDF pages to GPUI as raw pixels.
+image = { version = "0.25", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["syntect", "test-support"] }
+pdf-writer = "0.15"
 
 # Installers, built with cargo-packager (https://github.com/crabnebula-dev/cargo-packager)
 # from the release binary:

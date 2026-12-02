@@ -1,8 +1,8 @@
 //! One open document: a tab's content, whatever kind of file it is.
 //!
 //! What a file *is* decides what it gets: markdown gets the live-preview
-//! editor, other text a code editor, images are shown, binaries get the hex
-//! editor, and a file past its size limit says so rather than pretending to
+//! editor, other text a code editor, images are shown, PDFs get the viewer,
+//! binaries get the hex editor, and a file past its size limit says so rather than pretending to
 //! be empty.
 
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ use crate::editor::find_bar::{FindBar, FindBarEvent};
 use crate::editor::style::DocStyle;
 use crate::editor::{EditorEvent, MarkdownEditor};
 use crate::hex_view::{HexEvent, HexView};
+use crate::pdf_view::{PdfEvent, PdfView};
 use crate::settings::SettingsPage;
 use crate::state::AppState;
 use crate::theme::{MONO_FONT, UI_FONT};
@@ -40,6 +41,7 @@ pub enum Body {
         size: u64,
     },
     Hex(Entity<HexView>),
+    Pdf(Entity<PdfView>),
     Oversized {
         size: u64,
     },
@@ -96,6 +98,7 @@ impl Focusable for DocView {
             Body::Markdown { editor, .. } => editor.focus_handle(cx),
             Body::Text { editor, .. } => editor.focus_handle(cx),
             Body::Hex(hex) => hex.focus_handle(cx),
+            Body::Pdf(pdf) => pdf.focus_handle(cx),
             Body::Settings(page) => page.focus_handle(cx),
             _ => self.focus.clone(),
         }
@@ -177,9 +180,37 @@ impl DocView {
                     }));
                 Body::Hex(hex)
             }
+            Content::Pdf(bytes) => {
+                let pdf = cx.new(|cx| PdfView::new(bytes, window, cx));
+                doc._subs.push(cx.subscribe(&pdf, |_, _, _: &PdfEvent, cx| {
+                    cx.emit(DocEvent::Changed);
+                    cx.notify();
+                }));
+                Body::Pdf(pdf)
+            }
             Content::Oversized => Body::Oversized { size: file.size },
         };
         doc
+    }
+
+    pub fn pdf(&self) -> Option<&Entity<PdfView>> {
+        match &self.body {
+            Body::Pdf(pdf) => Some(pdf),
+            _ => None,
+        }
+    }
+
+    /// A PDF changed on disk. A viewer has nothing to lose, so it just
+    /// shows the new file, keeping its place; false if this isn't a PDF tab
+    /// or the file isn't a PDF any more.
+    pub fn reload_pdf(&mut self, file: AnyFile, cx: &mut Context<Self>) -> bool {
+        let (Body::Pdf(pdf), Content::Pdf(bytes)) = (&self.body, file.content) else {
+            return false;
+        };
+        pdf.update(cx, |p, cx| p.reload(bytes, cx));
+        self.stale = false;
+        cx.notify();
+        true
     }
 
     fn blank(path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
@@ -578,6 +609,18 @@ impl DocView {
                     format!("0x{:08x}", hex.cursor()).into(),
                 ]
             }
+            Body::Pdf(pdf) => {
+                let pdf = pdf.read(cx);
+                let mut facts = vec![project::human_size(pdf.byte_len() as u64).into()];
+                if let Some(n) = pdf.page_count() {
+                    facts.push(if n == 1 {
+                        "1 page".into()
+                    } else {
+                        format!("{n} pages").into()
+                    });
+                }
+                facts
+            }
             Body::Oversized { size } => vec![project::human_size(*size).into()],
             Body::Settings(_) => Vec::new(),
         }
@@ -648,6 +691,7 @@ impl Render for DocView {
                 .text_color(muted)
                 .child("mdedit can't display this kind of image."),
             Body::Hex(hex) => page.child(hex.clone()),
+            Body::Pdf(pdf) => page.child(pdf.clone()),
             Body::Settings(settings) => page.child(settings.clone()),
             Body::Oversized { size } => {
                 page.flex()
@@ -661,7 +705,7 @@ impl Render for DocView {
                         project::human_size(*size)
                     )))
                     .child(div().text_color(muted).child(
-                        "mdedit opens text and binaries up to 1 MB, and images up to 16 MB.",
+                        "mdedit opens text and binaries up to 1 MB, images up to 16 MB and PDFs up to 512 MB.",
                     ))
             }
         };

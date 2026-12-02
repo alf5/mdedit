@@ -22,6 +22,7 @@ pub mod markdown;
 pub mod math;
 pub mod mermaid;
 pub mod os;
+pub mod pdf;
 pub mod plot;
 pub mod prefs;
 pub mod project;

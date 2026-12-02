@@ -15,6 +15,9 @@ pub const TEXT_LIMIT: u64 = 1024 * 1024;
 /// An image is only ever displayed, so the ceiling is about not wedging the
 /// renderer rather than about editing.
 pub const IMAGE_LIMIT: u64 = 16 * 1024 * 1024;
+/// A PDF is only viewed too, and is read a page at a time once open; scanned
+/// books run to hundreds of megabytes, which is still fine to hold.
+pub const PDF_LIMIT: u64 = 512 * 1024 * 1024;
 
 /// One row of the tree. Directories are not recursed into here — the tree
 /// asks for a directory's children when it is expanded, so opening a folder
@@ -58,6 +61,8 @@ pub enum Content {
         mime: &'static str,
     },
     Binary(Vec<u8>),
+    /// A PDF, for the viewer.
+    Pdf(Vec<u8>),
     /// Past the limit for its kind; the tab says so rather than pretending
     /// the file is empty.
     Oversized,
@@ -70,6 +75,7 @@ impl Content {
             Content::Text(_) => "text",
             Content::Image { .. } => "image",
             Content::Binary(_) => "binary",
+            Content::Pdf(_) => "pdf",
             Content::Oversized => "oversized",
         }
     }
@@ -113,6 +119,21 @@ pub fn image_mime(path: &Path) -> Option<&'static str> {
     })
 }
 
+pub fn is_pdf_ext(path: &Path) -> bool {
+    ext_of(path) == "pdf"
+}
+
+/// The `%PDF-` header. The format allows it anywhere in the first kilobyte,
+/// which is trusted for a file named .pdf; anything else must start with it,
+/// or a note that merely mentions the header would open as a PDF.
+fn looks_like_pdf(bytes: &[u8], named_pdf: bool) -> bool {
+    if !named_pdf {
+        return bytes.starts_with(b"%PDF-");
+    }
+    let head = &bytes[..bytes.len().min(1024)];
+    head.windows(5).any(|w| w == b"%PDF-")
+}
+
 /// Git's heuristic, and it is the right one: a NUL byte early on means binary.
 /// Invalid UTF-8 counts too, because the editor can only hold a `String` — a
 /// Latin-1 file would otherwise arrive mangled, and mangled text that can be
@@ -153,10 +174,30 @@ pub fn read_any(path: &Path) -> Result<AnyFile, String> {
         return Ok(file(Content::Image { bytes, mime }));
     }
 
+    if is_pdf_ext(path) {
+        if size > PDF_LIMIT {
+            return Ok(file(Content::Oversized));
+        }
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        // Named .pdf but not one (an HTML error page saved by a browser, say):
+        // show what it really is.
+        if looks_like_pdf(&bytes, true) || size > TEXT_LIMIT {
+            return Ok(file(Content::Pdf(bytes)));
+        }
+        return Ok(file(if looks_binary(&bytes) {
+            Content::Binary(bytes)
+        } else {
+            Content::Text(String::from_utf8(bytes).map_err(|e| e.to_string())?)
+        }));
+    }
+
     if size > TEXT_LIMIT {
         return Ok(file(Content::Oversized));
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if looks_like_pdf(&bytes, false) {
+        return Ok(file(Content::Pdf(bytes)));
+    }
     if looks_binary(&bytes) {
         return Ok(file(Content::Binary(bytes)));
     }
@@ -312,6 +353,14 @@ mod tests {
         std::fs::write(dir.join("b.rs"), "fn main() {}\n").unwrap();
         std::fs::write(dir.join("c.bin"), [0u8, 1, 2, 3]).unwrap();
         std::fs::write(dir.join("d.png"), [0x89, b'P', b'N', b'G']).unwrap();
+        std::fs::write(dir.join("e.pdf"), b"\n%PDF-1.7\n%\xe2\xe3\n").unwrap();
+        std::fs::write(dir.join("f"), b"%PDF-1.4\n").unwrap();
+        std::fs::write(
+            dir.join("g.md"),
+            b"# On PDFs\n\nThey start with %PDF-1.7.\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("h.pdf"), b"<html>Not found</html>").unwrap();
 
         assert_eq!(
             read_any(&dir.join("a.md")).unwrap().content.kind(),
@@ -321,6 +370,13 @@ mod tests {
         assert_eq!(text.content, Content::Text("fn main() {}\n".into()));
         let bin = read_any(&dir.join("c.bin")).unwrap();
         assert_eq!(bin.content, Content::Binary(vec![0u8, 1, 2, 3]));
+        assert_eq!(read_any(&dir.join("e.pdf")).unwrap().content.kind(), "pdf");
+        assert_eq!(read_any(&dir.join("f")).unwrap().content.kind(), "pdf");
+        assert_eq!(
+            read_any(&dir.join("g.md")).unwrap().content.kind(),
+            "markdown"
+        );
+        assert_eq!(read_any(&dir.join("h.pdf")).unwrap().content.kind(), "text");
         let img = read_any(&dir.join("d.png")).unwrap();
         assert_eq!(img.name, "d.png");
         assert!(matches!(

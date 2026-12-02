@@ -956,7 +956,7 @@ impl Workspace {
         use project::Content;
         match &file.content {
             Content::Markdown(t) | Content::Text(t) => self.watch.record(&file.path, t),
-            Content::Image { bytes, .. } | Content::Binary(bytes) => {
+            Content::Image { bytes, .. } | Content::Binary(bytes) | Content::Pdf(bytes) => {
                 self.watch.record_bytes(&file.path, bytes)
             }
             Content::Oversized => {}
@@ -974,6 +974,16 @@ impl Workspace {
 
     fn disk_changed(&mut self, path: &Path, cx: &mut Context<Self>) {
         if let Some(doc) = self.find_path(path, cx) {
+            // A PDF tab can't have changes of its own: show the new file
+            // rather than asking (a LaTeX build rewriting its output, say).
+            if doc.read(cx).pdf().is_some()
+                && let Ok(file) = project::read_any(path)
+            {
+                self.stamp(&file);
+                if doc.update(cx, |d, cx| d.reload_pdf(file, cx)) {
+                    return;
+                }
+            }
             doc.update(cx, |d, cx| {
                 d.stale = true;
                 cx.notify();
@@ -2727,6 +2737,38 @@ mod tests {
         }));
         let editor = doc.read_with(cx, |d, _| d.markdown().cloned().unwrap());
         assert_eq!(editor.read_with(cx, |e, _| e.selection().head), 7);
+    }
+
+    #[gpui_kit::test]
+    fn a_pdf_opens_in_the_viewer_and_follows_the_disk(cx: &mut TestAppContext) {
+        let (h, ws) = setup(cx);
+        let dir = scratch("pdf");
+        let path = dir.join("paper.pdf");
+        std::fs::write(&path, crate::pdf_view::tests::sample_pdf()).unwrap();
+        cx.update_window(h, |_, window, cx| {
+            ws.update(cx, |ws, cx| ws.open_paths(vec![path.clone()], window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let doc = ws.read_with(cx, |ws, _| ws.active_doc().cloned().unwrap());
+        let pdf = doc
+            .read_with(cx, |d, _| d.pdf().cloned())
+            .expect("a PDF tab");
+        assert_eq!(pdf.read_with(cx, |p, _| p.page_count()), Some(3));
+        let status = doc.read_with(cx, |d, cx| d.status(cx));
+        assert!(status.iter().any(|s| s == "3 pages"), "{status:?}");
+        assert!(!doc.read_with(cx, |d, _| d.can_save()));
+
+        // Rewritten on disk (a build, say): shown at once, no question.
+        let mut bigger = crate::pdf_view::tests::sample_pdf();
+        bigger.extend_from_slice(b"\n% rebuilt\n");
+        std::fs::write(&path, &bigger).unwrap();
+        let watch = ws.read_with(cx, |ws, _| ws.watch.clone());
+        watch.check_all();
+        cx.run_until_parked();
+        assert!(!doc.read_with(cx, |d, _| d.stale), "no banner for a viewer");
+        assert_eq!(pdf.read_with(cx, |p, _| p.byte_len()), bigger.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui_kit::test]

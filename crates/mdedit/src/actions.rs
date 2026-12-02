@@ -40,6 +40,9 @@ gpui_kit::actions!(
         ToggleHexOverwrite,
         HexUndo,
         HexRedo,
+        PdfZoomIn,
+        PdfZoomOut,
+        PdfFitWidth,
     ]
 );
 
@@ -267,6 +270,39 @@ pub fn bind_keys(cx: &mut App) {
         bind(cx, "cmd-alt-f", FindReplace, Some("DocView"));
     } else {
         bind(cx, "ctrl-h", FindReplace, Some("DocView"));
+    }
+
+    // The PDF viewer reuses the editor's movement, copy and find commands.
+    let pdf = Some("PdfView");
+    for (keys, action) in [
+        ("up", Box::new(MoveUp) as Box<dyn Action>),
+        ("down", Box::new(MoveDown)),
+        ("pageup", Box::new(PageUp)),
+        ("pagedown", Box::new(PageDown)),
+        ("space", Box::new(PageDown)),
+        ("shift-space", Box::new(PageUp)),
+        ("home", Box::new(DocStart)),
+        ("end", Box::new(DocEnd)),
+        ("secondary-c", Box::new(Copy)),
+        ("secondary-a", Box::new(SelectAll)),
+        ("secondary-f", Box::new(Find)),
+        ("f3", Box::new(FindNext)),
+        ("shift-f3", Box::new(FindPrevious)),
+        ("escape", Box::new(Cancel)),
+        ("secondary-=", Box::new(PdfZoomIn)),
+        ("secondary-+", Box::new(PdfZoomIn)),
+        ("secondary-shift-=", Box::new(PdfZoomIn)),
+        ("secondary--", Box::new(PdfZoomOut)),
+        ("secondary-0", Box::new(PdfFitWidth)),
+    ] {
+        bind_boxed(cx, keys, action, pdf);
+    }
+    if cfg!(target_os = "macos") {
+        bind(cx, "cmd-up", DocStart, pdf);
+        bind(cx, "cmd-down", DocEnd, pdf);
+    } else {
+        bind(cx, "ctrl-home", DocStart, pdf);
+        bind(cx, "ctrl-end", DocEnd, pdf);
     }
 
     let hex = Some("HexView");

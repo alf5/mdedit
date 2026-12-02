@@ -210,7 +210,7 @@ impl Document {
                 Some(action) => self.action_target(&action),
                 None => annot
                     .get::<Object<'_>>(b"Dest")
-                    .and_then(|d| self.dest_target(d)),
+                    .and_then(|d| self.dest_target(d, 0)),
             };
             if let Some(target) = target {
                 out.push(Link { rect, target });
@@ -228,19 +228,26 @@ impl Document {
                 // can launch things: only web and mail links are kept.
                 crate::os::is_openable_link(&uri).then_some(LinkTarget::Uri(uri))
             }
-            "GoTo" => self.dest_target(action.get::<Object<'_>>(b"D")?),
+            "GoTo" => self.dest_target(action.get::<Object<'_>>(b"D")?, 0),
             _ => None,
         }
     }
 
     /// Where a destination points: an explicit `[page /XYZ left top zoom]`
     /// array, or a name looked up in the document's named destinations.
-    fn dest_target(&self, dest: Object<'_>) -> Option<LinkTarget> {
+    ///
+    /// A name can lead to another name, or a dictionary to itself, so
+    /// `depth` counts the steps: a hostile file could otherwise recurse
+    /// until the stack runs out, which takes the whole app down.
+    fn dest_target(&self, dest: Object<'_>, depth: u32) -> Option<LinkTarget> {
+        if depth > MAX_DEST_STEPS {
+            return None;
+        }
         match dest {
             Object::Array(a) => self.explicit_dest(&a),
-            Object::Name(n) => self.named_dest(n.as_ref()),
-            Object::String(s) => self.named_dest(s.as_bytes()),
-            Object::Dict(d) => self.dest_target(d.get::<Object<'_>>(b"D")?),
+            Object::Name(n) => self.named_dest(n.as_ref(), depth + 1),
+            Object::String(s) => self.named_dest(s.as_bytes(), depth + 1),
+            Object::Dict(d) => self.dest_target(d.get::<Object<'_>>(b"D")?, depth + 1),
             _ => None,
         }
     }
@@ -277,28 +284,55 @@ impl Document {
             .position(|p| p.raw().obj_id() == Some(id))
     }
 
-    fn named_dest(&self, name: &[u8]) -> Option<LinkTarget> {
+    fn named_dest(&self, name: &[u8], depth: u32) -> Option<LinkTarget> {
         let xref = self.pdf.xref();
         let catalog = xref.get::<Dict<'_>>(xref.root_id())?;
         // PDF 1.2 and later: a name tree under /Names /Dests.
         if let Some(tree) = catalog
             .get::<Dict<'_>>(b"Names")
             .and_then(|n| n.get::<Dict<'_>>(b"Dests"))
-            && let Some(dest) = name_tree_lookup(&tree, name, 0)
+            && let Some(dest) = name_tree_lookup(&tree, name)
         {
-            return self.dest_target(dest);
+            return self.dest_target(dest, depth);
         }
         // PDF 1.1: a plain dictionary under /Dests.
         let dests = catalog.get::<Dict<'_>>(b"Dests")?;
         let dest = dests.get::<Object<'_>>(name)?;
-        self.dest_target(dest)
+        self.dest_target(dest, depth)
     }
 }
 
-/// Look `key` up in a name tree, depth-first. Trees are shallow, but a
-/// damaged one could loop, hence the depth limit.
-fn name_tree_lookup<'a>(node: &Dict<'a>, key: &[u8], depth: u32) -> Option<Object<'a>> {
-    if depth > 32 {
+/// How many names or dictionaries a destination may pass through before it
+/// is given up on. Real files use one.
+const MAX_DEST_STEPS: u32 = 16;
+/// How many name-tree nodes one lookup may visit. Real trees hold thousands
+/// of names in a few dozen nodes.
+const MAX_TREE_NODES: usize = 10_000;
+
+/// Look `key` up in a name tree. The tree comes from the file, so it may
+/// loop back on itself or list the same kid many times over (which, nested,
+/// would mean exponentially many visits): each node is visited at most once,
+/// and only so many in all.
+fn name_tree_lookup<'a>(root: &Dict<'a>, key: &[u8]) -> Option<Object<'a>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut budget = MAX_TREE_NODES;
+    name_tree_walk(root, key, 0, &mut seen, &mut budget)
+}
+
+fn name_tree_walk<'a>(
+    node: &Dict<'a>,
+    key: &[u8],
+    depth: u32,
+    seen: &mut std::collections::HashSet<ObjectIdentifier>,
+    budget: &mut usize,
+) -> Option<Object<'a>> {
+    if depth > 32 || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    if let Some(id) = node.obj_id()
+        && !seen.insert(id)
+    {
         return None;
     }
     if let Some(names) = node.get::<Array<'a>>(b"Names") {
@@ -312,7 +346,7 @@ fn name_tree_lookup<'a>(node: &Dict<'a>, key: &[u8], depth: u32) -> Option<Objec
     }
     if let Some(kids) = node.get::<Array<'a>>(b"Kids") {
         for kid in kids.iter::<Dict<'a>>() {
-            if let Some(found) = name_tree_lookup(&kid, key, depth + 1) {
+            if let Some(found) = name_tree_walk(&kid, key, depth + 1, seen, budget) {
                 return Some(found);
             }
         }
@@ -844,6 +878,99 @@ mod tests {
         fn shareable<T: Send + Sync>() {}
         shareable::<Document>();
         shareable::<PageText>();
+    }
+
+    /// One page with one link to the named destination `start`, and the
+    /// catalog entries `extra` writes (its named destinations).
+    fn with_named_dests(extra: impl FnOnce(&mut PdfW, Ref)) -> Vec<u8> {
+        let mut pdf = PdfW::new();
+        let (catalog, tree, page, link) = (Ref::new(1), Ref::new(2), Ref::new(3), Ref::new(4));
+        extra(&mut pdf, catalog);
+        pdf.pages(tree).kids([page]).count(1);
+        let mut p = pdf.page(page);
+        p.media_box(PRect::new(0., 0., 612., 792.));
+        p.parent(tree);
+        p.annotations([link]);
+        p.finish();
+        let mut a = pdf.annotation(link);
+        a.subtype(AnnotationType::Link);
+        a.rect(PRect::new(72., 690., 200., 710.));
+        a.pair(PName(b"Dest"), PName(b"start"));
+        a.finish();
+        pdf.finish()
+    }
+
+    #[test]
+    fn a_name_that_names_itself_is_not_followed_forever() {
+        // /Dests << /start /start >>: every lookup leads back to itself.
+        let bytes = with_named_dests(|pdf, catalog| {
+            let mut c = pdf.indirect(catalog).dict();
+            c.pair(PName(b"Type"), PName(b"Catalog"));
+            c.pair(PName(b"Pages"), Ref::new(2));
+            c.insert(PName(b"Dests"))
+                .dict()
+                .pair(PName(b"start"), PName(b"start"));
+        });
+        let doc = Document::open(Arc::new(bytes), "").unwrap();
+        assert!(doc.links(0).is_empty());
+    }
+
+    #[test]
+    fn a_name_tree_listing_kids_over_and_over_is_walked_once() {
+        // Forty levels, each listing the next level twice: walked naively
+        // that is 2^40 visits. "start" isn't in it.
+        let bytes = with_named_dests(|pdf, catalog| {
+            let first = 100;
+            let mut c = pdf.indirect(catalog).dict();
+            c.pair(PName(b"Type"), PName(b"Catalog"));
+            c.pair(PName(b"Pages"), Ref::new(2));
+            c.insert(PName(b"Names"))
+                .dict()
+                .pair(PName(b"Dests"), Ref::new(first));
+            c.finish();
+            for level in 0..40 {
+                let mut node = pdf.indirect(Ref::new(first + level)).dict();
+                if level < 39 {
+                    let next = Ref::new(first + level + 1);
+                    node.insert(PName(b"Kids")).array().items([next, next]);
+                } else {
+                    node.insert(PName(b"Names")).array();
+                }
+            }
+        });
+        let doc = Document::open(Arc::new(bytes), "").unwrap();
+        let started = std::time::Instant::now();
+        assert!(doc.links(0).is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn named_destinations_are_found() {
+        let bytes = with_named_dests(|pdf, catalog| {
+            let mut c = pdf.indirect(catalog).dict();
+            c.pair(PName(b"Type"), PName(b"Catalog"));
+            c.pair(PName(b"Pages"), Ref::new(2));
+            let mut names = c.insert(PName(b"Names")).dict();
+            let mut dests = names.insert(PName(b"Dests")).dict();
+            let mut entries = dests.insert(PName(b"Names")).array();
+            entries.item(Str(b"start"));
+            entries
+                .push()
+                .array()
+                .item(Ref::new(3))
+                .item(PName(b"XYZ"))
+                .item(0.)
+                .item(700.)
+                .item(0.);
+        });
+        let doc = Document::open(Arc::new(bytes), "").unwrap();
+        assert_eq!(
+            doc.links(0)[0].target,
+            LinkTarget::Page {
+                index: 0,
+                top: Some(92.)
+            }
+        );
     }
 
     #[test]

@@ -121,6 +121,14 @@ pub fn config(name: &str, p: &Palette) -> ThemeConfig {
     c.list_active = Some(hex(with_alpha(p.accent, 0x26)));
     c.list_active_border = Some(hex(with_alpha(p.accent, 0x00)));
     c.window_border = Some(hex(p.border));
+    // Scrollbars float over what they scroll, which is sometimes a white PDF
+    // page whatever the theme: a clear track, and a thumb grey enough to
+    // show on that and on the theme's own background. Left to the kit, the
+    // track is the background (a black bar across a page, in a dark theme)
+    // and the thumb the 8% hover tint, all but invisible.
+    c.scrollbar = Some(hex([0, 0, 0, 0]));
+    c.scrollbar_thumb = Some(hex(with_alpha(p.text_muted, 0xb3)));
+    c.scrollbar_thumb_hover = Some(hex(with_alpha(p.text, 0xcc)));
 
     // The kit's syntax colours for this mode, on the document's background
     // so code reads as part of the page.
@@ -188,4 +196,24 @@ pub fn apply(theme_id: &str, window: &mut Window, cx: &mut App) {
         t.dark_theme = dark;
     });
     Theme::change(mode, Some(window), cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::config;
+    use mdedit_core::themes;
+
+    #[test]
+    fn scrollbars_have_a_clear_track_and_a_visible_thumb() {
+        for dark in [false, true] {
+            let p = themes::system_palette(dark);
+            let t = config("t", &p);
+            let c = &t.colors;
+            assert_eq!(c.scrollbar.as_deref(), Some("#00000000"));
+            let thumb = c.scrollbar_thumb.as_deref().unwrap();
+            let thumb = themes::parse_hex(thumb).unwrap();
+            assert!(thumb[3] >= 0x99, "{thumb:?}");
+            assert!(c.scrollbar_thumb_hover.is_some());
+        }
+    }
 }

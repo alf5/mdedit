@@ -92,6 +92,19 @@ jobs:
             target/aarch64-apple-darwin/release/mdedit \
             target/x86_64-apple-darwin/release/mdedit
 
+      # cargo-packager downloads AppRun as 0764 and copies it into the
+      # AppDir as 0744, which appimagetool now refuses ("others cannot
+      # execute it"). It skips the download when the file is there, so put
+      # it there first, executable by all.
+      - name: AppRun for the AppImage
+        if: runner.os == 'Linux'
+        run: |
+          dir="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/AppRun-x86_64" \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 0755 "$dir/AppRun-x86_64"
+
       # Windows only makes the NSIS installer unless asked: ask for the MSI
       # (WiX) too.
       - name: Package

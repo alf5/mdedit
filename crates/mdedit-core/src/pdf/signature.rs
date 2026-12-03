@@ -216,6 +216,16 @@ impl Signature {
     /// Is its signer trusted, or issued by someone trusted, at the trusted
     /// time it existed by, else at `now`?
     pub fn vouched_at(&self, trust: &Trust, now: i64) -> bool {
+        // A timestamp service's certificate, trusted for its times, says
+        // nothing about who signed.
+        if self.kind == SignatureKind::Person
+            && self
+                .certificate
+                .as_deref()
+                .is_some_and(super::trust::for_timestamps_only)
+        {
+            return false;
+        }
         let at = self.existed_by(trust).unwrap_or(now);
         trust.vouches_for(&self.path, at)
     }
@@ -358,15 +368,17 @@ impl Document {
     /// Every signature, checked. `bytes` are the file this was opened
     /// from.
     pub fn signatures(&self, bytes: &[u8]) -> Vec<Signature> {
+        let fields = self.signature_fields();
         let mut versions = Versions {
             bytes,
             now: None,
             signed: HashMap::new(),
+            stamps: self.valid_stamps(bytes, &fields),
         };
         let stored = self.stored_evidence();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for (field, id) in self.signature_fields() {
+        for (field, id) in fields {
             if out.len() >= MAX_SIGNATURES {
                 break;
             }
@@ -581,6 +593,53 @@ impl Document {
 }
 
 impl Document {
+    /// The document timestamps (their signature objects) among `fields`
+    /// that check out over the file around them.
+    fn valid_stamps(
+        &self,
+        bytes: &[u8],
+        fields: &[(String, ObjectIdentifier)],
+    ) -> HashSet<ObjectIdentifier> {
+        let xref = self.pdf.xref();
+        let mut out = HashSet::new();
+        for (_, id) in fields.iter().take(MAX_SIGNATURES) {
+            let Some(dict) = xref.get::<Dict<'_>>(*id) else {
+                continue;
+            };
+            if dict
+                .get::<Name<'_>>(b"SubFilter")
+                .as_ref()
+                .map(Name::as_str)
+                != Some("ETSI.RFC3161")
+            {
+                continue;
+            }
+            let range: Vec<i64> = dict
+                .get::<Array<'_>>(b"ByteRange")
+                .map(|a| a.iter::<i64>().collect())
+                .unwrap_or_default();
+            let Some((parts, _)) = byte_range(bytes, &range) else {
+                continue;
+            };
+            let contents = dict
+                .get::<hayro::hayro_syntax::object::String<'_>>(b"Contents")
+                .map(|s| s.as_bytes().to_vec());
+            let token = contents.as_deref().and_then(|c| {
+                SliceReader::new(c)
+                    .ok()?
+                    .tlv_bytes()
+                    .ok()
+                    .map(<[u8]>::to_vec)
+            });
+            if let Some(token) = token
+                && super::timestamp::check_document(&token, &parts).check == Check::Valid
+            {
+                out.insert(*id);
+            }
+        }
+        out
+    }
+
     /// A document timestamp: a timestamp service's token over the file
     /// around it.
     fn check_document_timestamp(
@@ -1044,6 +1103,8 @@ struct Versions<'b> {
     now: Option<Snapshot>,
     /// By where the version ends; `None` if it couldn't be read.
     signed: HashMap<usize, Option<(Document, Option<Snapshot>)>>,
+    /// Document timestamps that check out, by their signature objects.
+    stamps: HashSet<ObjectIdentifier>,
 }
 
 impl Versions<'_> {
@@ -1062,14 +1123,15 @@ impl Versions<'_> {
 
     /// What differs between the version ending at `end` and `now`.
     fn changes(&mut self, end: usize, now: &Document) -> Changes {
-        let now = self.now.get_or_insert_with(|| Snapshot::of(now));
+        let stamps = &self.stamps;
+        let now = self.now.get_or_insert_with(|| Snapshot::of(now, stamps));
         let Some(Some((doc, snap))) = self.signed.get_mut(&end) else {
             return Changes {
                 unknown: true,
                 ..Changes::default()
             };
         };
-        let then = snap.get_or_insert_with(|| Snapshot::of(doc));
+        let then = snap.get_or_insert_with(|| Snapshot::of(doc, stamps));
         then.against(now)
     }
 }
@@ -1118,7 +1180,8 @@ const ACROFORM_SKIP: &[&[u8]] = &[b"Fields", b"SigFlags", b"DR"];
 const PAGE_SKIP: &[&[u8]] = &[b"Annots", b"Parent"];
 
 impl Snapshot {
-    fn of(doc: &Document) -> Snapshot {
+    /// `stamps`: the document timestamps that check out.
+    fn of(doc: &Document, stamps: &HashSet<ObjectIdentifier>) -> Snapshot {
         let xref = doc.pdf.xref();
         let pages = doc.pdf.pages();
         let page_ids: HashSet<ObjectIdentifier> =
@@ -1190,7 +1253,7 @@ impl Snapshot {
                         continue;
                     } else if is_signature_widget(&annot) {
                         if let Some(id) = id
-                            && is_unseen_timestamp(&annot)
+                            && is_unseen_timestamp(&annot, stamps)
                         {
                             snap.stamps.insert(id);
                         }
@@ -1268,10 +1331,18 @@ impl Snapshot {
     }
 }
 
-/// A widget with no size on the page, or hidden, whose field holds a
-/// document timestamp. PAdES lets these (and the validation data with
-/// them) be added to any signed document: they show nothing.
-fn is_unseen_timestamp(annot: &Dict<'_>) -> bool {
+/// A widget with no size on the page, or hidden, that does nothing (no
+/// actions, no fields below it) and whose field holds one of `stamps`, the
+/// document timestamps that check out. PAdES lets these (and the
+/// validation data with them) be added to any signed document: they show
+/// nothing.
+fn is_unseen_timestamp(annot: &Dict<'_>, stamps: &HashSet<ObjectIdentifier>) -> bool {
+    if [b"A".as_slice(), b"AA", b"Kids"]
+        .iter()
+        .any(|k| annot.contains_key(k))
+    {
+        return false;
+    }
     let rect: Vec<f64> = annot
         .get::<Array<'_>>(b"Rect")
         .map(|a| a.iter::<f64>().collect())
@@ -1286,9 +1357,8 @@ fn is_unseen_timestamp(annot: &Dict<'_>) -> bool {
     }
     let mut d = annot.clone();
     for _ in 0..MAX_FIELD_DEPTH {
-        if let Some(v) = d.get::<Dict<'_>>(b"V") {
-            return v.get::<Name<'_>>(b"SubFilter").as_ref().map(Name::as_str)
-                == Some("ETSI.RFC3161");
+        if let Some(v) = d.get_ref(b"V") {
+            return stamps.contains(&ObjectIdentifier::from(v));
         }
         match d.get::<Dict<'_>>(b"Parent") {
             Some(p) => d = p,
@@ -1812,9 +1882,12 @@ mod tests {
         assert!(sigs[0].later.document);
         // And the same file signed as it is compares as unchanged.
         let doc = Document::open(long.clone(), "").unwrap();
-        let a = Snapshot::of(&doc);
+        let a = Snapshot::of(&doc, &HashSet::new());
         assert!(a.complete);
-        assert_eq!(a.against(&Snapshot::of(&doc)), Changes::default());
+        assert_eq!(
+            a.against(&Snapshot::of(&doc, &HashSet::new())),
+            Changes::default()
+        );
     }
 
     fn snap(forms: &[(u32, u8)], sigs: &[(u32, u8)]) -> Snapshot {
@@ -1912,7 +1985,7 @@ mod tests {
         f.dict(&mut h, &catalog, 0);
         assert!(!f.complete);
         // With room, the whole document is read.
-        assert!(Snapshot::of(&doc).complete);
+        assert!(Snapshot::of(&doc, &HashSet::new()).complete);
     }
 
     #[test]

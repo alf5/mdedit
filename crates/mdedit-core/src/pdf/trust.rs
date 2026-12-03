@@ -447,6 +447,15 @@ fn timestamp_roots() -> &'static [Certificate] {
 
 /// A certificate's extended key usage: whether it is critical, and the
 /// uses it allows. None when it has none (no limit).
+/// Is the certificate (DER) for timestamps and nothing else? Trusting a
+/// timestamp service trusts its certificate for times, never as a person.
+pub(super) fn for_timestamps_only(der: &[u8]) -> bool {
+    Certificate::from_der(der)
+        .ok()
+        .and_then(|c| extended_uses(&c))
+        .is_some_and(|(_, uses)| uses == [oid(TIME_STAMPING)])
+}
+
 pub(super) fn extended_uses(cert: &Certificate) -> Option<(bool, Vec<Oid>)> {
     let ext = cert
         .tbs_certificate

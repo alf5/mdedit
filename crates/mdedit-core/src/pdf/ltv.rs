@@ -552,28 +552,120 @@ mod tests {
         );
     }
 
+    /// `stamped` (signed, then timestamped) with the timestamp's widget
+    /// written again, as `change` makes it, in an update after.
+    fn rewidget(stamped: &[u8], from: usize, change: impl Fn(&str) -> String) -> Vec<u8> {
+        let text = String::from_utf8_lossy(&stamped[from..]).into_owned();
+        let at = text.find("/Subtype /Widget").unwrap();
+        let head = &text[..at];
+        let obj = head.rfind(" 0 obj").unwrap();
+        let num: u32 = head[..obj]
+            .rsplit(char::is_whitespace)
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let body_start = obj + " 0 obj\n".len();
+        let body_end = body_start + text[body_start..].find("\nendobj").unwrap();
+        let body = change(&text[body_start..body_end]);
+        let tail = write::read_tail(stamped).unwrap();
+        write::append(
+            stamped,
+            &tail,
+            vec![Obj {
+                num,
+                generation: 0,
+                body: body.into_bytes(),
+            }],
+            tail.size,
+        )
+    }
+
     #[test]
-    fn a_seen_timestamp_is_a_change() {
-        // A document timestamp's field drawn on the page is a signature
-        // like any other: under a lock, it breaks it.
+    fn a_timestamp_widget_that_shows_or_does_something_is_a_change() {
         let id = DigitalId::create("Locker", None, KeyKind::P256).unwrap();
         let service = FakeService::new(now());
         let stamp = stamper(&service);
         let signed =
             Arc::new(sign_with(&sample(), &id, &spec(true), &SignTime::now(), None).unwrap());
         let stamped = timestamp_document(&signed, &stamp).unwrap();
-        let seen = String::from_utf8_lossy(&stamped[signed.len()..])
-            .replace("/Rect [0 0 0 0]", "/Rect [0 0 9 9]");
-        let mut bytes = signed.to_vec();
-        bytes.extend_from_slice(seen.as_bytes());
-        // The same length, so the offsets hold: "9 9" for "0 0".
-        assert_eq!(bytes.len(), stamped.len());
-        let sigs = check(&bytes);
+        let trust = Trust::new([id.signer.fingerprint.clone()], []);
+        let changes: [&dyn Fn(&str) -> String; 3] = [
+            // Drawn on the page.
+            &|b| b.replace("/Rect [0 0 0 0]", "/Rect [0 0 90 90]"),
+            // Running something when the page opens.
+            &|b| {
+                b.replace(
+                    " >>",
+                    " /AA << /PO << /S /JavaScript /JS (app.alert(1)) >> >> >>",
+                )
+            },
+            // Acting when clicked.
+            &|b| b.replace(" >>", " /A << /S /URI /URI (http://example.org) >> >>"),
+        ];
+        for change in changes {
+            let bytes = rewidget(&stamped, signed.len(), change);
+            let sigs = check(&bytes);
+            assert_eq!(sigs[1].check, Check::Valid, "the timestamp still holds");
+            assert!(sigs[0].later.signatures);
+            assert!(matches!(sigs[0].status(&trust), Status::Bad(_)));
+        }
+        // Left as it was: no change.
+        let same = rewidget(&stamped, signed.len(), str::to_string);
+        assert!(!check(&same)[0].later.any());
+    }
+
+    #[test]
+    fn a_widget_for_a_timestamp_that_doesnt_hold_is_a_change() {
+        let id = DigitalId::create("Locker", None, KeyKind::P256).unwrap();
+        let service = FakeService::new(now());
+        let stamp = stamper(&service);
+        let signed =
+            Arc::new(sign_with(&sample(), &id, &spec(true), &SignTime::now(), None).unwrap());
+        let mut stamped = timestamp_document(&signed, &stamp).unwrap();
+        // Damage the token's own signature, at its end: `30 82 len len`.
+        let hole = signed.len()
+            + String::from_utf8_lossy(&stamped[signed.len()..])
+                .find("/Contents <")
+                .unwrap()
+            + "/Contents <".len();
+        let digits = std::str::from_utf8(&stamped[hole + 4..hole + 8]).unwrap();
+        let len = usize::from_str_radix(digits, 16).unwrap() + 4;
+        let at = hole + (len - 4) * 2;
+        stamped[at] = if stamped[at] == b'0' { b'1' } else { b'0' };
+        let sigs = check(&stamped);
+        assert!(matches!(sigs[1].check, Check::Broken(_)));
         assert!(sigs[0].later.signatures);
         assert!(matches!(
-            sigs[0].status(&Trust::new([], [])),
+            sigs[0].status(&Trust::new([id.signer.fingerprint.clone()], [])),
             Status::Bad(_)
         ));
+    }
+
+    #[test]
+    fn a_timestamp_services_certificate_vouches_for_no_person() {
+        // Someone signs with the service's own certificate and key.
+        let service = FakeService::new(now());
+        let id = DigitalId::from_keyed(
+            service.service.1.clone(),
+            vec![service.root.1.clone()],
+            &service.service.0,
+        );
+        let signed =
+            Arc::new(sign_with(&sample(), &id, &spec(false), &SignTime::now(), None).unwrap());
+        let sigs = check(&signed);
+        assert_eq!(sigs[0].check, Check::Valid);
+        // Trusted as a service: its certificate, or its issuer.
+        for trust in [
+            Trust::new([id.signer.fingerprint.clone()], []),
+            Trust::new([], [service.root.1.to_der().unwrap()]),
+        ] {
+            assert!(!sigs[0].vouched(&trust));
+            assert!(matches!(
+                sigs[0].status(&trust),
+                Status::Good { trusted: false, .. }
+            ));
+        }
     }
 
     #[test]

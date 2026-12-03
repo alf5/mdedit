@@ -22,6 +22,10 @@ pub struct AppState {
     pub unlocked: HashMap<String, Arc<DigitalId>>,
     /// Who is trusted, made when first asked and again after a change.
     trust: std::cell::RefCell<Option<Arc<Trust>>>,
+    /// Where the EU trusted lists are kept.
+    eu_dir: Option<PathBuf>,
+    /// The EU trusted lists, once read.
+    pub eu: crate::eu_lists::EuStatus,
 }
 
 impl Global for AppState {}
@@ -35,6 +39,8 @@ impl AppState {
             trusted_dir: dirs::config_dir().map(|d| d.join("mdedit").join("trusted")),
             unlocked: HashMap::new(),
             trust: Default::default(),
+            eu_dir: dirs::cache_dir().map(|d| d.join("mdedit").join("eu-lists")),
+            eu: Default::default(),
         });
     }
 
@@ -48,6 +54,8 @@ impl AppState {
             trusted_dir: None,
             unlocked: HashMap::new(),
             trust: Default::default(),
+            eu_dir: None,
+            eu: Default::default(),
         });
     }
 
@@ -58,6 +66,11 @@ impl AppState {
         state.trusted_dir = Some(dir.join("trusted"));
         state.ids_dir = Some(dir);
         state.trust.take();
+    }
+
+    /// Where the EU trusted lists are kept, if anywhere.
+    pub fn eu_dir(&self) -> Option<PathBuf> {
+        self.eu_dir.clone()
     }
 
     /// The Digital IDs on file, if there's anywhere to keep them.
@@ -108,7 +121,12 @@ impl AppState {
                 .values()
                 .map(|id| id.signer.fingerprint.clone()),
         );
-        let trust = Arc::new(Trust::new(signers, issuers));
+        let eu = state
+            .prefs
+            .eu_lists
+            .then(|| state.eu.lists.clone())
+            .flatten();
+        let trust = Arc::new(Trust::new(signers, issuers).with_eu(eu));
         *state.trust.borrow_mut() = Some(trust.clone());
         trust
     }

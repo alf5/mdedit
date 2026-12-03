@@ -123,6 +123,9 @@ pub struct Prefs {
     /// Ask signers' issuers online whether their Digital IDs were revoked
     /// whenever a signed PDF is opened. Off: only when asked.
     pub check_revocation: bool,
+    /// Believe the EU trusted lists: fetched from the Commission and each
+    /// country, and kept. Off: nothing is fetched.
+    pub eu_lists: bool,
 }
 
 impl Default for Prefs {
@@ -151,6 +154,7 @@ impl Default for Prefs {
             timestamp_server: None,
             sign_timestamp: false,
             check_revocation: false,
+            eu_lists: false,
         }
     }
 }

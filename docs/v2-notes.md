@@ -293,12 +293,10 @@ Arch, Wayland, RADV Vulkan). Kept here so later milestones don't relearn them.
   `existed_by` is the earliest of that and any later valid document
   timestamp covering it. Validity and revocation are judged at that time
   when there is one.
-- **Network** lives in the app crate only. Timestamp services are
-  **http://** (ureq without TLS: rustls would bring ring, which is C; the
-  token is signed and checked, so TLS adds nothing). Revocation fetches
-  (`net.rs`) go only to public addresses (global IPv6 only), pin the
-  resolved IP, and follow no redirects, because the URLs come from
-  certificates anyone can write.
+- **Network** lives in the app crate only (see https below). Revocation
+  fetches (`net.rs`) go only to public addresses (global IPv6 only) and
+  follow no redirects, because the URLs come from certificates anyone can
+  write.
 - **Signing** (`pdf/sign.rs`) writes one update with a hole for the
   signature (`SIG_BYTES`), hashes around it, and fills it with
   `ETSI.CAdES.detached` CMS. Self-made Digital IDs start a day early, so a
@@ -309,5 +307,49 @@ Arch, Wayland, RADV Vulkan). Kept here so later milestones don't relearn them.
   certificates go into a `/DSS` update, then a document timestamp
   (`/SubFilter /ETSI.RFC3161`, an invisible widget on page 1). It runs
   automatically after signing with trusted time, best effort.
-- **Planned next**: https (rustls-graviola, with a P-521 check) and the EU
-  trusted list (bergshamra for its XML signatures).
+
+## https and the EU trusted lists (after 2.2)
+
+- **https** is rustls 0.23 (no default features; `std`, `tls12`) with
+  `rustls-graviola` as the crypto provider, through ureq 3's
+  `rustls-no-provider` and webpki roots. aws-lc-rs and ring were rejected
+  as C.
+  - graviola asserts its CPU features and panics without them, so
+    `net::https_works()` checks first (x86-64: aes, pclmulqdq, bmi1, adx,
+    avx, avx2; aarch64: neon, aes, pmull, sha2). Without them https URLs
+    are refused with `NO_HTTPS`, and the EU lists setting is greyed out.
+  - graviola verifies no P-521, which some servers (Hungary's trusted list)
+    use, so `net::crypto()` adds ECDSA P-521/SHA-512 with the `p521` crate.
+  - **Public addresses only**: a ureq `Resolver` (`PublicOnly`) refuses a
+    lookup if any address isn't public, so every connection (redirects
+    included) is checked, with no proxy. Timestamp services may be local
+    (the person typed them) and follow up to 5 redirects; revocation
+    follows none; the EU lists follow up to 5, public only.
+- **EU trusted lists** (`mdedit-core/src/pdf/eu_list.rs`; app side
+  `eu_lists.rs`). ETSI TS 119 612. The list of lists (LOTL) is believed
+  only when signed by a certificate pinned in `pdf/eu/` (taken from LOTL
+  399, see its README) or one learned through the Commission's pivot lists
+  (only `ec.europa.eu` URLs). Each country's list must be signed by a
+  certificate the LOTL names for that territory, and its territory must
+  match.
+  - **XML signatures** via bergshamra 0.12 (`rustcrypto` feature), with
+    `trusted_keys_only`; mdedit's own checks come first: exactly one
+    `ds:Signature`, a child of the root; exactly one Reference, `URI=""`,
+    with the enveloped transform and only c14n besides; no DOCTYPE or
+    entities. The list is then read with the signature skipped.
+  - **What vouches**: a CA/QC service whose status at the signing time
+    (from `ServiceHistory`) was granted or equivalent, not limited to
+    website certificates, that issued a certificate in the chain (same
+    subject and key), for a signer whose certificate carries qcStatements
+    with QcCompliance. TSA/QTST services recognise timestamps.
+  - **Kept** in the cache folder (`eu-lists/`), written whole or not at
+    all, and checked again on every read (milliseconds per list). Fetched
+    again after 7 days or past the LOTL's next update; a country whose
+    fetch fails keeps its old list. 6 at a time, about 40 s for all;
+    Cyprus's server sometimes resets the connection.
+  - bergshamra's `rustcrypto` feature brings `kryptering`, a whole second
+    RustCrypto generation (0.14, post-quantum included): the release binary
+    grew by about 7 MB with all of this.
+  - Live tests, ignored by default: `MDEDIT_EU_OUT=dir cargo test -p mdedit
+    the_real_lists -- --ignored` fetches; `MDEDIT_EU_DIR=dir cargo test -p
+    mdedit-core the_real_lists -- --ignored` reads them.

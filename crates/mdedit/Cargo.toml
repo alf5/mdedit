@@ -33,7 +33,15 @@ hayro = "0.9"
 image = { version = "0.25", default-features = false }
 # Asks a timestamp service for trusted time, when signing asks for it.
 # Plain http only: timestamps are signed, and TLS would bring ring's C.
-ureq = { version = "3", default-features = false }
+# https through rustls with graviola's cryptography (Rust and formally
+# verified assembly, no C), and Mozilla's roots compiled in.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-graviola = "0.4"
+# P-521 certificates, which graviola doesn't check (Hungary's list is
+# served with one).
+p521 = { version = "0.13", features = ["ecdsa"] }
+sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

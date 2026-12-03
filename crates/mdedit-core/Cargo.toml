@@ -46,8 +46,14 @@ x509-tsp = "0.1"
 cmpv2 = "0.2"
 # Asking whether a Digital ID was revoked (OCSP).
 x509-ocsp = "0.2"
+# Checking the EU trusted lists' XML signatures (XAdES), pure Rust.
+bergshamra-dsig = { version = "0.12", default-features = false, features = ["rustcrypto"] }
+bergshamra-keys = { version = "0.12", default-features = false, features = ["rustcrypto"] }
+base64 = "0.22"
 
 [dev-dependencies]
+# Writes the test signers' keys for signing test trusted lists.
+p256 = { version = "0.13", features = ["pem"] }
 # Makes OCSP answers for the revocation tests.
 x509-ocsp = { version = "0.2", features = ["builder"] }
 # Builds the small PDFs the viewer's tests read.

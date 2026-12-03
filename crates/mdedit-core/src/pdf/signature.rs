@@ -227,7 +227,17 @@ impl Signature {
             return false;
         }
         let at = self.existed_by(trust).unwrap_or(now);
-        trust.vouches_for(&self.path, at)
+        trust.vouches_for(&self.path, at) || trust.eu_signer(&self.path, at).is_some()
+    }
+
+    /// The EU trusted list that vouches for its signer, if one does (and
+    /// the person didn't trust them some other way first).
+    pub fn eu_vouch(&self, trust: &Trust) -> Option<super::eu_list::Vouch> {
+        if self.kind != SignatureKind::Person {
+            return None;
+        }
+        let at = self.existed_by(trust).unwrap_or_else(unix_now);
+        trust.eu_signer(&self.path, at)
     }
 
     /// Likewise, now.
@@ -356,7 +366,10 @@ impl Signature {
 /// Does a timestamp check out, from a service that is recognised or
 /// trusted?
 fn trusted(ts: &Timestamp, trust: &Trust) -> bool {
-    ts.check == Check::Valid && (ts.known || trust.vouches_for(&ts.path, ts.at))
+    ts.check == Check::Valid
+        && (ts.known
+            || trust.vouches_for(&ts.path, ts.at)
+            || trust.eu_timestamp(&ts.path, ts.at).is_some())
 }
 
 impl Document {

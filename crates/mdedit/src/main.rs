@@ -10,6 +10,7 @@ mod assets;
 mod digital_ids;
 mod doc;
 mod editor;
+mod eu_lists;
 mod files;
 mod hex_view;
 mod net;
@@ -94,6 +95,7 @@ fn main() {
         gpui_kit::init(cx);
         theme::register_fonts(cx);
         AppState::init(cx);
+        eu_lists::start(false, cx);
         actions::bind_keys(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

@@ -86,7 +86,7 @@ impl IdsPanel {
             .then(|| crate::timestamp::url_problem(url))
             .flatten();
         if let Some(problem) = problem {
-            self.server_error = Some(problem.into());
+            self.server_error = Some(problem);
         } else {
             self.server_error = None;
             let url = (!url.is_empty()).then(|| url.to_string());
@@ -672,11 +672,9 @@ mod tests {
         panel.update(cx, |p, cx| p.type_server("timestamp.digicert.com", cx));
         assert!(panel.read_with(cx, |p, _| p.server_error().is_some()));
         panel.update(cx, |p, cx| {
-            p.type_server("https://timestamp.digicert.com", cx)
+            p.type_server("ftp://timestamp.digicert.com", cx)
         });
-        assert!(panel.read_with(cx, |p, _| {
-            p.server_error().is_some_and(|e| e.contains("try http://"))
-        }));
+        assert!(panel.read_with(cx, |p, _| p.server_error().is_some()));
         assert_eq!(
             cx.update(|_, cx| AppState::prefs(cx).timestamp_server.clone()),
             None

@@ -32,6 +32,7 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
 mod annot;
+mod eu_list;
 mod ltv;
 mod revocation;
 mod sign;
@@ -45,6 +46,10 @@ mod write;
 
 pub use annot::{
     Editable, Item, Kind, MAX_SIZE, MIN_SIZE, SaveError, check, flatten, save, text_width,
+};
+pub use eu_list::{
+    EuTrust, LOTL_URL, ListOfLists, Pointer, TrustedList, Vouch, lotl_signers, pivots,
+    read_list_of_lists, read_trusted_list,
 };
 pub use ltv::{LongTerm, add_long_term, store_validation};
 pub use revocation::{

@@ -22,6 +22,7 @@ use x509_cert::Certificate;
 use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage};
 use x509_cert::spki::SubjectPublicKeyInfoOwned;
 
+use super::eu_list::{EuTrust, Vouch};
 use super::signature::Check;
 
 /// How far up a chain of issuers is followed.
@@ -235,7 +236,7 @@ fn path_len(cert: &Certificate) -> Option<usize> {
 }
 
 /// May `cert` vouch for a certificate with `below` issuers between them?
-fn reaches(cert: &Certificate, below: usize) -> bool {
+pub(super) fn reaches(cert: &Certificate, below: usize) -> bool {
     path_len(cert).is_none_or(|max| below <= max)
 }
 
@@ -323,7 +324,8 @@ impl CertPath {
     }
 }
 
-/// The certificates the person trusts.
+/// The certificates the person trusts, and the EU trusted lists if they
+/// asked for them.
 pub struct Trust {
     /// Every trusted certificate, as a signer.
     fingerprints: HashSet<String>,
@@ -331,6 +333,7 @@ pub struct Trust {
     issuers: Vec<(String, Certificate)>,
     /// For each open top seen, which issuers signed it.
     signed: Mutex<HashMap<Vec<u8>, Vec<usize>>>,
+    eu: Option<std::sync::Arc<EuTrust>>,
 }
 
 impl std::fmt::Debug for Trust {
@@ -338,6 +341,7 @@ impl std::fmt::Debug for Trust {
         f.debug_struct("Trust")
             .field("fingerprints", &self.fingerprints.len())
             .field("issuers", &self.issuers.len())
+            .field("eu", &self.eu.as_ref().map(|e| e.lists().len()))
             .finish()
     }
 }
@@ -375,7 +379,32 @@ impl Trust {
             fingerprints: fps,
             issuers,
             signed: Mutex::new(HashMap::new()),
+            eu: None,
         }
+    }
+
+    /// Also believe the EU trusted lists.
+    pub fn with_eu(mut self, eu: Option<std::sync::Arc<EuTrust>>) -> Trust {
+        self.eu = eu;
+        self
+    }
+
+    /// The EU trusted lists this trust asks, if any.
+    pub fn eu(&self) -> Option<&EuTrust> {
+        self.eu.as_deref()
+    }
+
+    /// Does an EU trusted list vouch for the signer at the start of
+    /// `path` at `at`: a qualified certificate from a qualified service in
+    /// good standing then?
+    pub fn eu_signer(&self, path: &CertPath, at: i64) -> Option<Vouch> {
+        self.eu.as_ref()?.signer(&path.certificates(), at)
+    }
+
+    /// Does an EU trusted list name the timestamp service at the start of
+    /// `path` as a qualified one in good standing at `at`?
+    pub fn eu_timestamp(&self, path: &CertPath, at: i64) -> Option<Vouch> {
+        self.eu.as_ref()?.timestamp(&path.certificates(), at)
     }
 
     /// Is this very certificate trusted?

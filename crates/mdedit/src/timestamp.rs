@@ -20,18 +20,18 @@ pub fn host(url: &str) -> &str {
 
 /// Why `url` can't be a timestamp service's address, if it can't.
 ///
-/// Only `http://`: a timestamp is signed by its service and checked here,
-/// so a secure connection would add nothing, and leaving it out keeps
-/// mdedit free of TLS and the C and assembly its cryptography brings.
-pub fn url_problem(url: &str) -> Option<&'static str> {
+/// http:// or https://. A timestamp is signed by its service and checked
+/// here, so http:// is as safe; https:// also keeps who is asking private.
+pub fn url_problem(url: &str) -> Option<String> {
     let url = url.trim();
-    if url.starts_with("https://") {
-        Some(
-            "mdedit asks timestamp services over http://. Timestamps are signed, so they \
-             don't need https. Most services answer on both: try http://.",
-        )
-    } else if !url.starts_with("http://") || host(url).is_empty() {
-        Some("Enter the service's address, starting with http://.")
+    let web = url.starts_with("http://") || url.starts_with("https://");
+    if !web || host(url).is_empty() {
+        Some("Enter the service's address, starting with http:// or https://.".into())
+    } else if url.starts_with("https://") && !crate::net::https_works() {
+        Some(format!(
+            "This computer can't make secure connections: {}. Try http://.",
+            crate::net::NO_HTTPS
+        ))
     } else {
         None
     }
@@ -41,12 +41,17 @@ pub fn url_problem(url: &str) -> Option<&'static str> {
 /// `url`, checked.
 pub fn fetch(url: &str, signature: &[u8]) -> Result<Vec<u8>, String> {
     let host = host(url);
+    if let Some(why) = url_problem(url) {
+        return Err(why);
+    }
     let (request, nonce) = timestamp_request(signature);
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
-        .http_status_as_error(false)
-        .build()
-        .into();
+    // The person chose the service, so it may be on their own network.
+    let agent = crate::net::Ask {
+        timeout: TIMEOUT,
+        public_only: false,
+        redirects: 5,
+    }
+    .agent();
     let mut reply = agent
         .post(url)
         .header("Content-Type", REQUEST_TYPE)
@@ -125,11 +130,11 @@ pub(crate) mod tests {
         assert_eq!(url_problem(" http://timestamp.digicert.com "), None);
         assert!(url_problem("timestamp.digicert.com").is_some());
         assert!(url_problem("http://").is_some());
-        assert!(
-            url_problem("https://ts.ssl.com")
-                .unwrap()
-                .contains("try http://")
+        assert_eq!(
+            url_problem("https://ts.ssl.com").is_none(),
+            crate::net::https_works()
         );
+        assert!(url_problem("ftp://ts.example").is_some());
     }
 
     #[test]

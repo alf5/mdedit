@@ -926,6 +926,14 @@ impl Render for SignatureList {
             // here.
             let through_issuer = !mine && !is_trusted && s.vouched(&trust);
             let fingerprint = fingerprint.filter(|_| !mine && !through_issuer);
+            let vouched_by = through_issuer.then(|| match s.eu_vouch(&trust) {
+                Some(v) => format!(
+                    "A qualified certificate from {}, on {}'s trusted list",
+                    v.provider,
+                    crate::eu_lists::country(&v.territory)
+                ),
+                None => "Issued by someone you trust".to_string(),
+            });
             let certificate = s.certificate.clone();
             let pdf_view = pdf.clone();
             let pdf_trust = pdf.clone();
@@ -983,13 +991,8 @@ impl Render for SignatureList {
                                 .child("One of your Digital IDs"),
                         )
                     })
-                    .when(through_issuer, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("Issued by someone you trust"),
-                        )
+                    .when_some(vouched_by, |d, words| {
+                        d.child(div().text_xs().text_color(muted).child(words))
                     })
                     .when_some(fingerprint, |d, fp| {
                         d.child(

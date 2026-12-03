@@ -4,7 +4,7 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mdedit_core::digital_ids::TrustedCert;
@@ -278,7 +278,80 @@ impl Render for TrustPanel {
                          Revocation in a signature's details.",
                     )),
             )
+            .child(eu_section(cx))
     }
+}
+
+/// The EU trusted lists: a switch, what's kept, and what went wrong.
+fn eu_section(cx: &mut Context<TrustPanel>) -> impl IntoElement {
+    let theme = cx.theme();
+    let (muted, danger) = (theme.muted_foreground, theme.danger);
+    let on = AppState::prefs(cx).eu_lists;
+    let works = crate::net::https_works();
+    let state = cx.global::<AppState>();
+    let status = crate::eu_lists::summary(&state.eu, crate::eu_lists::now());
+    let busy = state.eu.busy;
+    let problems = state.eu.problems.clone();
+    let explain = if works {
+        "Signatures made with a qualified certificate from a provider the EU's \
+         trusted lists name show as verified, and so do timestamps from \
+         qualified timestamp services. mdedit fetches the lists (a few \
+         megabytes in all) from the European Commission and each country \
+         every week."
+            .to_string()
+    } else {
+        format!("Not available: {}.", crate::net::NO_HTTPS)
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .pt(px(4.))
+        .child(
+            Checkbox::new("trust-eu-lists")
+                .label("Trust qualified signatures on the EU trusted lists")
+                .checked(on && works)
+                .disabled(!works)
+                .on_click(cx.listener(|_, on: &bool, _, cx| {
+                    let on = *on;
+                    AppState::update_prefs(cx, |p| p.eu_lists = on);
+                    if on {
+                        crate::eu_lists::start(false, cx);
+                    } else {
+                        AppState::trust_changed(cx);
+                        cx.refresh_windows();
+                    }
+                    cx.notify();
+                })),
+        )
+        .child(div().pl(px(24.)).text_xs().text_color(muted).child(explain))
+        .when(on && works, |d| {
+            d.child(
+                div()
+                    .pl(px(24.))
+                    .pt(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .when_some(status, |d, s| d.child(div().text_sm().child(s)))
+                    .child(
+                        Button::new("trust-eu-update")
+                            .xsmall()
+                            .outline()
+                            .label("Update Now")
+                            .disabled(busy)
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                crate::eu_lists::start(true, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(
+                problems
+                    .into_iter()
+                    .map(move |p| div().pl(px(24.)).text_xs().text_color(danger).child(p)),
+            )
+        })
 }
 
 #[cfg(test)]

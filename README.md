@@ -236,6 +236,12 @@ signature, and sign with a Digital ID, checking the signatures others made.
   - **Trusted time** from a timestamp service is checked too. The widely
     used free services (DigiCert, Sectigo, Entrust, GlobalSign, SSL.com) are
     recognised already; others can be trusted from a signature.
+  - **EU trusted lists** (in **Settings**, off by default): signatures made
+    with a qualified certificate from a provider on the EU's trusted lists
+    show as verified, naming the provider and its country, and qualified
+    timestamp services are recognised. mdedit fetches the lists weekly from
+    the European Commission and each country, checks each list's signature,
+    and keeps them on this computer.
   - **Check Revocation** asks the signer's issuer whether the Digital ID was
     withdrawn. **Settings** can do that on opening (off by default, since
     asking tells the issuer someone is checking). Answers stored in the
@@ -249,8 +255,8 @@ signature, and sign with a Digital ID, checking the signatures others made.
     signed copy. Anything you added is saved first and is part of what you
     sign.
   - **Trusted time** (off by default) asks the timestamp service set in
-    **Settings** to vouch for when you signed; only a hash of the signature
-    is sent. With trusted time on, what's needed to check the signature for
+    **Settings** (http:// or https://) to vouch for when you signed; only a
+    hash of the signature is sent. With trusted time on, what's needed to check the signature for
     years to come is stored with it (**long-term validation**).
   - **Add Long-Term Validation…**, at the foot of the signature list, does
     the same for a PDF that is already signed: it stores the issuers'
@@ -386,8 +392,11 @@ The repository has three crates:
   makes no network calls of its own. It is unit-tested.
 - `crates/mdedit-pdf`: Markdown to Typst to PDF.
 - `crates/mdedit`: the GPUI app, including the only network code: asking
-  a timestamp service (`timestamp.rs`) and issuers about revocation
-  (`net.rs`), both only when asked.
+  a timestamp service (`timestamp.rs`), issuers about revocation
+  (`net.rs`), and fetching the EU trusted lists (`eu_lists.rs`), each only
+  when asked. https uses rustls with
+  [graviola](https://github.com/ctz/graviola)'s cryptography, so there is
+  no C.
 
 Engineering notes are in `docs/v2-notes.md`.
 

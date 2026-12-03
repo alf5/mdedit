@@ -529,7 +529,18 @@ pub(crate) mod tests {
     use x509_cert::builder::{Builder as _, CertificateBuilder, Profile};
     use x509_cert::name::Name;
     use x509_cert::serial_number::SerialNumber;
-    use x509_cert::time::Validity;
+    use x509_cert::time::{Time, Validity};
+
+    /// A test certificate's dates: from a day ago, so a time taken just
+    /// before the certificate was made still falls inside them, for
+    /// `secs` after now.
+    pub(crate) fn validity(secs: u64) -> Validity {
+        let now = std::time::SystemTime::now();
+        Validity {
+            not_before: Time::try_from(now - Duration::from_secs(86_400)).unwrap(),
+            not_after: Time::try_from(now + Duration::from_secs(secs)).unwrap(),
+        }
+    }
 
     /// A P-256 key and its certificate: an issuer when `issuer` is None and
     /// `ca`, else signed by `issuer`.
@@ -567,7 +578,7 @@ pub(crate) mod tests {
         ])
         .unwrap();
         // Long-lived, so tests can give times years ahead.
-        let validity = Validity::from_now(Duration::from_secs(3600 * 24 * 365 * 40)).unwrap();
+        let validity = validity(3600 * 24 * 365 * 40);
         let builder =
             CertificateBuilder::new(profile, serial, validity, subject, spki, signer).unwrap();
         let cert = builder.build::<p256::ecdsa::DerSignature>().unwrap();
@@ -587,7 +598,7 @@ pub(crate) mod tests {
             path_len_constraint: path_len,
         };
         let serial = SerialNumber::new(&[7, 8, 9]).unwrap();
-        let validity = Validity::from_now(Duration::from_secs(3600 * 24 * 365 * 40)).unwrap();
+        let validity = validity(3600 * 24 * 365 * 40);
         let subject = Name::from_str(&format!("CN={name}")).unwrap();
         let builder =
             CertificateBuilder::new(profile, serial, validity, subject, spki, &issuer.0).unwrap();
@@ -634,7 +645,7 @@ pub(crate) mod tests {
             enable_key_encipherment: false,
         };
         let serial = SerialNumber::new(&[4, 5, 6]).unwrap();
-        let validity = Validity::from_now(Duration::from_secs(3600 * 24 * 365 * years)).unwrap();
+        let validity = validity(3600 * 24 * 365 * years);
         let subject = Name::from_str(&format!("CN={name}")).unwrap();
         let mut builder =
             CertificateBuilder::new(profile, serial, validity, subject, spki, &issuer.0).unwrap();

@@ -862,7 +862,7 @@ pub(crate) mod tests {
     use x509_cert::name::Name;
     use x509_cert::serial_number::SerialNumber;
     use x509_cert::spki::SubjectPublicKeyInfoOwned;
-    use x509_cert::time::{Time, Validity};
+    use x509_cert::time::Time;
     use x509_ocsp::builder::OcspResponseBuilder;
     use x509_ocsp::{OcspGeneralizedTime, ResponderId, RevokedInfo, SingleResponse};
 
@@ -900,7 +900,7 @@ pub(crate) mod tests {
             enable_key_agreement: false,
             enable_key_encipherment: false,
         };
-        let validity = Validity::from_now(Duration::from_secs(3600 * 24 * 365 * 5)).unwrap();
+        let validity = crate::pdf::trust::tests::validity(3600 * 24 * 365 * 5);
         let subject = Name::from_str(&format!("CN={name}")).unwrap();
         let mut b = CertificateBuilder::new(
             profile,
@@ -1089,7 +1089,7 @@ pub(crate) mod tests {
             let mut b = CertificateBuilder::new(
                 profile,
                 SerialNumber::new(&[0x20]).unwrap(),
-                Validity::from_now(Duration::from_secs(3600 * 24 * 365)).unwrap(),
+                crate::pdf::trust::tests::validity(3600 * 24 * 365),
                 Name::from_str("CN=Responder").unwrap(),
                 spki,
                 &ca.0,

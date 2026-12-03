@@ -239,3 +239,75 @@ Arch, Wayland, RADV Vulkan). Kept here so later milestones don't relearn them.
   `zen:cols` on release, as one undo step.
 - **Column widths** come from each cell's text shaped unwrapped (so markup
   doesn't count), then saved widths, then scaling down to fit.
+
+## PDFs (2.2)
+
+- **Reading and drawing**: hayro 0.9, in mdedit-core (`pdf.rs`). Text and
+  letter boxes come from running a page through hayro's interpreter with a
+  device that records glyphs instead of painting them; words and lines are
+  inferred from the gaps. Everything is in points on the page as shown
+  (origin top left, y down, the page's rotation applied), so selection,
+  find, links, items and signature boxes share one space.
+- **The column** is laid out by hand (`pdf_view.rs`): page places follow
+  from zoom and page sizes alone, only pages near the viewport are elements,
+  and drawing and text extraction run on background threads. A pointer
+  position maps to a page point by arithmetic.
+- **Writing** (`pdf/write.rs`, pdf-writer 0.15): every save is an
+  incremental update appended to the file, never a rewrite, so signatures
+  over the earlier bytes stay valid. Dictionaries are rewritten by reading
+  their raw syntax and changing one entry. The writer refuses hostile
+  offsets and deep nesting.
+- **Items** (`pdf/annot.rs`) are FreeText and Ink annotations with their own
+  appearance streams, so every viewer shows them; each carries its own
+  description under `/MdeditItem`, which is how mdedit finds its own items
+  again. Others' annotations are left alone. The viewer draws an item from
+  the same one-page preview PDF that saving writes, so what's seen is what's
+  saved. Make Permanent appends page content instead (flattening).
+- **Pointer shapes**: GPUI has only the system cursors (arrow, I-beam,
+  crosshair, hands, resize arrows), no custom images, so a ready tool shows
+  a faint preview of its item at the pointer (`ann.hover`, `ghost`) plus a
+  banner in the toolbar (`mode_words`).
+
+## Digital ID signatures (2.2)
+
+- **Pure Rust throughout**: RustCrypto `cms`, `x509-cert` 0.2, `x509-tsp`,
+  `x509-ocsp`, `rsa`, `p256`/`p384`, `sha2`, and `p12-keystore` for
+  `.p12`/`.pfx`. No hardware tokens or smart cards, by decision.
+- **Checking** (`pdf/signature.rs`): the CMS signature over `/ByteRange`;
+  then what changed after signing, by comparing a `Snapshot` of the signed
+  version (the file cut where the signature's range ends) with the whole
+  file: pages, annotations, form fields, bookmarks, further signatures;
+  then whether the certifying signature's DocMDP permission (read from the
+  signed version, so a later update can't loosen it) allows that.
+- **Exempt from DocMDP**, as PAdES says: the `/DSS` store and document
+  timestamps. Only a timestamp widget that does nothing (no `/A`, `/AA` or
+  `/Kids`, flat or hidden) and whose timestamp checks out is exempt;
+  anything else that looks like one counts as a change.
+- **Trust** (`pdf/trust.rs`) is the person's call: a certificate they
+  trusted, or one an issuer they added as an issuer vouches for (within its
+  dates and path length). Trusting from a signature trusts only that leaf.
+  Timestamp services are recognised by bundled Mozilla roots
+  (`pdf/roots/README.md`), for timestamps only; a certificate whose only
+  purpose is timestamping never vouches for a person.
+- **Time**: a signature's trusted time is its RFC 3161 timestamp, and
+  `existed_by` is the earliest of that and any later valid document
+  timestamp covering it. Validity and revocation are judged at that time
+  when there is one.
+- **Network** lives in the app crate only. Timestamp services are
+  **http://** (ureq without TLS: rustls would bring ring, which is C; the
+  token is signed and checked, so TLS adds nothing). Revocation fetches
+  (`net.rs`) go only to public addresses (global IPv6 only), pin the
+  resolved IP, and follow no redirects, because the URLs come from
+  certificates anyone can write.
+- **Signing** (`pdf/sign.rs`) writes one update with a hole for the
+  signature (`SIG_BYTES`), hashes around it, and fills it with
+  `ETSI.CAdES.detached` CMS. Self-made Digital IDs start a day early, so a
+  slow clock still accepts them; test certificates do the same
+  (`trust::tests::validity`), or a second ticking over between reading the
+  clock and making a certificate fails a test now and then.
+- **Long-term validation** (`pdf/ltv.rs`): OCSP answers, CRLs and
+  certificates go into a `/DSS` update, then a document timestamp
+  (`/SubFilter /ETSI.RFC3161`, an invisible widget on page 1). It runs
+  automatically after signing with trusted time, best effort.
+- **Planned next**: https (rustls-graviola, with a P-521 check) and the EU
+  trusted list (bergshamra for its XML signatures).

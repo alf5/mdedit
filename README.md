@@ -10,6 +10,9 @@ you type is what gets saved, byte for byte. The editor draws that text
 formatted, so headings look like headings and `**bold**` looks bold, but
 nothing is converted back and forth behind your back.
 
+It also opens PDFs: to read, fill in with text, ticks and a drawn
+signature, and sign with a Digital ID, checking the signatures others made.
+
 ## Writing
 
 - **Three ways to see a document**, switched in the status bar or with
@@ -172,15 +175,18 @@ nothing is converted back and forth behind your back.
     on a click.
   - **Files** shows the folder opened with `Ctrl/Cmd+Shift+K`. It reads each
     directory when you expand it.
-  - **Backlinks** lists what links to the document (see above).
+  - **Backlinks** lists what links to the document (see above). For a
+    signed PDF this tab is **Signatures** instead.
 - **Quick Open** (`Ctrl/Cmd+P`) searches recent files and the open folder.
 - **Anything opens.**
   - **Markdown** gets the editor.
   - **Other text** gets a code editor with syntax highlighting.
   - **Images** are shown.
+  - **PDFs** get a viewer you can fill in and sign (see below).
   - **Binaries** get a hex editor, in overwrite mode by default. `Insert`
     switches it to insert mode.
-  - **Size limits:** text and binaries stop at 1 MB, and images at 16 MB.
+  - **Size limits:** text and binaries stop at 1 MB, images at 16 MB, and
+    PDFs at 512 MB.
 - **Changes on disk.** When something else writes to an open file (a
   `git pull`, another editor), a banner offers three choices:
   - **Reload** takes the file's version.
@@ -193,6 +199,78 @@ nothing is converted back and forth behind your back.
   returns the shell prompt at once.
 - **File associations** for `.md`, `.markdown`, `.mdown` and `.mkd` come with
   the installers.
+
+## PDFs
+
+- **Reading.** Every page is in one scrolling column, drawn as it comes into
+  view, so long documents open at once.
+  - **Zoom** with the toolbar or `Ctrl/Cmd+=` and `Ctrl/Cmd+-`; **Fit
+    Width** (`Ctrl/Cmd+0`) follows the window. The page box jumps to a page.
+  - **Select text** by dragging, double-clicking a word or triple-clicking a
+    line (`Shift`+click extends), and copy it. **Find** (`Ctrl/Cmd+F`)
+    highlights every match.
+  - **Links** open in the browser or jump to their page.
+  - **Protected PDFs** ask for their password.
+- **Filling in.** The toolbar adds **Text**, **ticks** (✓), **crosses** (✕)
+  and a **drawn signature** (Sign › Draw Signature, drawn once and kept).
+  - While a tool is ready, a banner beside the tools says what a click
+    does, and a faint copy of what it would add follows the pointer. `Esc`,
+    or the banner's ✕, puts the tool down.
+  - Drag an item to move it, its corners to size it, and the handle above
+    it to turn it (it settles on quarter turns; with `Shift`, every 15°). Double-click text to edit it;
+    `Delete` removes the selected item. Undo and redo work as in a document.
+  - **Saving** appends what you added to the file as ordinary PDF
+    annotations, so every viewer shows them and the original bytes stay as
+    they were. mdedit can move and change them again later.
+  - **Make Permanent** draws them into the pages themselves, so no program
+    can move or remove them. You can undo it until you close the tab.
+- **Checking signatures.** A signed PDF shows a bar over its pages saying
+  whether the signatures hold and who made them; **Details** lists them in
+  the sidebar.
+  - Each signature says whether the document changed after it was signed,
+    and whether its signer allowed that change. **View Signed Version**
+    shows the document exactly as that signer signed it.
+  - A signature whose maker you haven't trusted shows **identity not
+    verified** (amber), not as broken. **Trust This Identity** trusts that
+    one certificate.
+  - **Trusted time** from a timestamp service is checked too. The widely
+    used free services (DigiCert, Sectigo, Entrust, GlobalSign, SSL.com) are
+    recognised already; others can be trusted from a signature.
+  - **Check Revocation** asks the signer's issuer whether the Digital ID was
+    withdrawn. **Settings** can do that on opening (off by default, since
+    asking tells the issuer someone is checking). Answers stored in the
+    document are always used, with no network.
+- **Signing with a Digital ID.** Sign › **Sign with Digital ID…**, then drag
+  a box for the signature (or click for the usual size).
+  - The dialog picks the Digital ID, a reason, whether the box shows your
+    drawn signature and name or the name only, and whether others may still
+    fill in, comment and sign, or nothing may change (locking the document).
+  - **Sign & Save** signs the file in place; **Sign & Save As…** writes a
+    signed copy. Anything you added is saved first and is part of what you
+    sign.
+  - **Trusted time** (off by default) asks the timestamp service set in
+    **Settings** to vouch for when you signed; only a hash of the signature
+    is sent. With trusted time on, what's needed to check the signature for
+    years to come is stored with it (**long-term validation**).
+  - **Add Long-Term Validation…**, at the foot of the signature list, does
+    the same for a PDF that is already signed: it stores the issuers'
+    answers and adds a document timestamp. It breaks no signature, even in
+    a locked document.
+  - Adding to a document a signer limited asks first, and offers to save
+    your additions as a copy instead.
+- **Digital IDs** live in **Settings**:
+  - **Create Personal Digital ID…** makes one for your name, protected by a
+    password; **Add from File…** imports a `.p12` or `.pfx` from a
+    certificate provider. Both are copied into mdedit's config folder, still
+    locked; the password is never stored, though the signing dialog can
+    remember it until you quit.
+  - **Export Certificate…** saves the certificate (not the key) for others,
+    so they can trust your signatures.
+  - **Trusted Certificates** lists whose signatures show as verified. **Add
+    Certificate…** takes a person's certificate, or an issuer's (a company
+    that gives its people Digital IDs), which vouches for every ID it
+    issued.
+  - Hardware tokens and smart cards aren't supported.
 
 ## Export
 
@@ -265,6 +343,9 @@ same on every system.
 | `F3` / `Shift+F3` | Next / previous match |
 | `Tab` / `Shift+Tab` | Indent / outdent; next / previous table cell |
 | `Insert` or `Ctrl/Cmd+Shift+O` | Hex editor: overwrite / insert |
+| `Ctrl/Cmd+=` / `-` / `0` | PDF: zoom in / out / fit width |
+| `Space` / `Shift+Space` | PDF: next / previous screen |
+| `Esc` | PDF: put the tool down, or close Find |
 
 ## Install
 
@@ -301,9 +382,12 @@ The repository has three crates:
 
 - `crates/mdedit-core`: the document model and everything that isn't UI,
   such as Markdown structure, editing commands, tables, themes, merge, import
-  and export. It is unit-tested.
+  and export, and PDF reading, annotations and signatures (`src/pdf/`). It
+  makes no network calls of its own. It is unit-tested.
 - `crates/mdedit-pdf`: Markdown to Typst to PDF.
-- `crates/mdedit`: the GPUI app.
+- `crates/mdedit`: the GPUI app, including the only network code: asking
+  a timestamp service (`timestamp.rs`) and issuers about revocation
+  (`net.rs`), both only when asked.
 
 Engineering notes are in `docs/v2-notes.md`.
 

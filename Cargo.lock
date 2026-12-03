@@ -7194,7 +7194,7 @@ checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
 
 [[package]]
 name = "mdedit"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "arboard",
  "async-channel",
@@ -7218,7 +7218,7 @@ dependencies = [
 
 [[package]]
 name = "mdedit-core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "bezel-mermaid",
  "cmpv2",
@@ -7258,7 +7258,7 @@ dependencies = [
 
 [[package]]
 name = "mdedit-pdf"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "mdedit-core",
  "pulldown-cmark",

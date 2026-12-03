@@ -23,6 +23,9 @@ use crate::state::AppState;
 
 /// Lists are fetched again after this long.
 const STALE: i64 = 7 * 24 * 3600;
+/// A list fetched this long past its own next update is refused: it may be
+/// an old one served again.
+const LATE: i64 = 30 * 24 * 3600;
 /// The biggest list (Germany's) is a few megabytes.
 const MAX_LIST: u64 = 32 << 20;
 /// Some countries' servers are slow.
@@ -190,6 +193,28 @@ fn read_kept(dir: &Path) -> Result<Kept, String> {
     })
 }
 
+/// Should a list just fetched replace the one kept? Not if it's older than
+/// that (an old list, signed then, served again), nor long past its own
+/// next update.
+fn current(
+    sequence: u64,
+    next_update: Option<i64>,
+    kept: Option<u64>,
+    at: i64,
+) -> Result<(), String> {
+    if let Some(kept) = kept
+        && sequence < kept
+    {
+        return Err(format!(
+            "the list fetched (number {sequence}) is older than the one kept (number {kept})"
+        ));
+    }
+    if next_update.is_some_and(|due| at - due > LATE) {
+        return Err("the list fetched is long out of date".to_string());
+    }
+    Ok(())
+}
+
 /// Fetch a list.
 fn get(url: &str) -> Result<Vec<u8>, String> {
     let host = crate::net::host(url);
@@ -245,6 +270,16 @@ fn fetch_all(
                 .map_err(|e| format!("The EU list doesn't check out: {e}"))?
         }
     };
+    let kept = std::fs::read(dir.join("lotl.xml"))
+        .ok()
+        .and_then(|old| read_list_of_lists(&old, &known).ok());
+    current(
+        lotl.sequence,
+        lotl.next_update,
+        kept.map(|k| k.sequence),
+        now(),
+    )
+    .map_err(|e| format!("The EU list wasn't updated: {e}."))?;
     learn_signers(dir, &lotl.signers);
     write(&dir.join("lotl.xml"), &xml).map_err(|e| format!("Couldn't keep the EU list ({e})."))?;
 
@@ -254,10 +289,19 @@ fn fetch_all(
         for _ in 0..AT_ONCE {
             s.spawn(|| {
                 while let Some(ptr) = lotl.lists.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let path = list_path(dir, &ptr.territory);
                     let got = fetch(&ptr.url).and_then(|xml| {
-                        read_trusted_list(&xml, ptr)?;
-                        write(&list_path(dir, &ptr.territory), &xml)
-                            .map_err(|e| format!("couldn't keep it ({e})"))
+                        let list = read_trusted_list(&xml, ptr)?;
+                        let kept = std::fs::read(&path)
+                            .ok()
+                            .and_then(|old| read_trusted_list(&old, ptr).ok());
+                        current(
+                            list.sequence,
+                            list.next_update,
+                            kept.map(|k| k.sequence),
+                            now(),
+                        )?;
+                        write(&path, &xml).map_err(|e| format!("couldn't keep it ({e})"))
                     });
                     if let Err(why) = got {
                         let why = why.trim_end_matches('.');
@@ -337,7 +381,7 @@ pub fn start(fetch: bool, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{EuStatus, ago, fetch_all, get, now, read_kept, stale, summary};
+    use super::{EuStatus, ago, current, fetch_all, get, now, read_kept, stale, summary};
     use crate::state::AppState;
     use gpui_kit::TestAppContext;
     use mdedit_core::pdf::EuTrust;
@@ -360,6 +404,19 @@ mod tests {
         );
         status.busy = true;
         assert_eq!(summary(&status, 1000).unwrap(), "Getting the lists…");
+    }
+
+    #[test]
+    fn an_older_or_long_overdue_list_replaces_nothing() {
+        let day = 24 * 3600;
+        assert!(current(5, Some(1000 * day), None, 900 * day).is_ok());
+        assert!(current(5, Some(1000 * day), Some(5), 900 * day).is_ok());
+        assert!(current(6, None, Some(5), 900 * day).is_ok());
+        let older = current(4, Some(1000 * day), Some(5), 900 * day).unwrap_err();
+        assert!(older.contains("older than the one kept"), "{older}");
+        // A little late is usual; long overdue isn't.
+        assert!(current(5, Some(1000 * day), None, 1010 * day).is_ok());
+        assert!(current(5, Some(1000 * day), None, 1040 * day).is_err());
     }
 
     #[gpui_kit::test]

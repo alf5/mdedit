@@ -190,26 +190,35 @@ impl EuTrust {
 
     /// A service in good standing at `at`, of the kind wanted, whose
     /// certificate is `cert` itself (same name and key) or issued `cert`.
+    /// The dates and reach judged are the listed certificate's, not those
+    /// of whatever copy came with the document: it must be valid at `at`
+    /// and allow `below` issuers under it.
     fn service_for(
         &self,
         cert: &Certificate,
         at: i64,
         timestamps: bool,
         itself: bool,
+        below: usize,
     ) -> Option<(usize, usize)> {
         let tbs = &cert.tbs_certificate;
         let key = if itself { &tbs.subject } else { &tbs.issuer };
         let found = self.by_subject.get(&key.to_der().ok()?)?;
         found.iter().find_map(|&(l, s, c)| {
             let service = &self.lists[l].services[s];
-            let theirs = &service.certs[c].tbs_certificate;
+            let listed = &service.certs[c];
+            let theirs = &listed.tbs_certificate;
             let matches = if itself {
                 theirs.subject_public_key_info == tbs.subject_public_key_info
             } else {
                 signed_by(cert, &theirs.subject_public_key_info)
             };
-            (matches && service.qualified_timestamps == timestamps && service.good_at(at))
-                .then_some((l, s))
+            (matches
+                && service.qualified_timestamps == timestamps
+                && service.good_at(at)
+                && valid_at(listed, at)
+                && reaches(listed, below))
+            .then_some((l, s))
         })
     }
 
@@ -233,35 +242,29 @@ impl EuTrust {
             if !valid_at(cert, at) {
                 return None;
             }
-            if let Some(found) = self.service_for(cert, at, false, true)
-                && reaches(cert, i - 1)
-            {
+            if let Some(found) = self.service_for(cert, at, false, true, i - 1) {
                 return Some(self.vouch(found));
             }
         }
         // The service's certificate issued the last one shown.
         let top = chain.last()?;
-        let found = self.service_for(top, at, false, false)?;
-        let (l, s) = found;
-        let service = &self.lists[l].services[s];
-        service
-            .certs
-            .iter()
-            .any(|c| valid_at(c, at) && reaches(c, chain.len() - 1))
-            .then(|| self.vouch(found))
+        self.service_for(top, at, false, false, chain.len() - 1)
+            .map(|found| self.vouch(found))
     }
 
     /// Is the timestamp service whose certificate starts `chain` a
-    /// qualified one, in good standing at `at`?
+    /// qualified one, in good standing at `at`? (That its certificate is
+    /// one for timestamps, and its chain valid then, is checked with the
+    /// timestamp.)
     pub(super) fn timestamp(&self, chain: &[Certificate], at: i64) -> Option<Vouch> {
-        for cert in chain {
-            if let Some(found) = self.service_for(cert, at, true, true) {
+        for (i, cert) in chain.iter().enumerate() {
+            if let Some(found) = self.service_for(cert, at, true, true, i.saturating_sub(1)) {
                 return Some(self.vouch(found));
             }
         }
         // Some lists name the timestamp service by its issuer's certificate.
         let top = chain.last()?;
-        self.service_for(top, at, true, false)
+        self.service_for(top, at, true, false, chain.len() - 1)
             .map(|found| self.vouch(found))
     }
 }
@@ -940,6 +943,33 @@ pub(crate) mod tests {
         let other = cert("Other CA", true, None);
         let carol = person("Carol", &other, true);
         assert_eq!(eu.signer(&[carol.1, other.1], n), None);
+    }
+
+    #[test]
+    fn the_listed_certificate_s_dates_count_not_the_document_s_copy() {
+        let n = now();
+        let year = 365 * 24 * 3600;
+        let ca = cert("Qualified CA", true, None);
+        let e = [Entry {
+            kind: QC,
+            cert: &ca.1,
+            standing: vec![("granted", n - 10 * year)],
+            uses: Some("ForeSignatures"),
+        }];
+        let eu = trust_of(&e);
+        let alice = person("Alice", &ca, true);
+        // The service's certificate, as listed, starts a day ago; a copy
+        // with the same name and key but dates reaching back years (its
+        // own signature no longer holds) comes with the signature.
+        let mut copy = ca.1.clone();
+        copy.tbs_certificate.validity.not_before = x509_cert::time::Time::try_from(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(20 * year as u64),
+        )
+        .unwrap();
+        let then = n - 5 * year;
+        assert_eq!(eu.signer(&[alice.1.clone(), copy], then), None);
+        assert_eq!(eu.signer(&[alice.1.clone(), ca.1.clone()], then), None);
+        assert!(eu.signer(&[alice.1, ca.1], n).is_some());
     }
 
     #[test]

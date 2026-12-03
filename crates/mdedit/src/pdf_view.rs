@@ -1200,7 +1200,7 @@ impl PdfView {
                 .update(cx, |i, cx| i.set_value(shown, window, cx));
         }
         let tools = self.render_tools(cx);
-        let hint = self.render_digital_hint(cx);
+        let hint = self.render_mode_hint(cx);
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
         div()
@@ -1572,7 +1572,7 @@ impl Render for PdfView {
         let near = visible.start.saturating_sub(1)..(visible.end + 1).min(layout.tops.len());
         self.fetch(&layout, near.clone(), window, cx);
 
-        self.prepare_items(&layout, near.clone(), window);
+        self.prepare_items(&layout, near.clone(), window, cx);
         self.prepare_sign_preview(window, cx);
         let pages: Vec<AnyElement> = near
             .map(|p| self.render_page(p, &layout, window, cx))
@@ -1614,6 +1614,11 @@ impl Render for PdfView {
                         .bg(canvas_bg)
                         .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
                         .on_mouse_move(cx.listener(Self::mouse_move))
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            if !*hovered && this.ann.hover.take().is_some() {
+                                cx.notify();
+                            }
+                        }))
                         .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
                         .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
                         .child(
@@ -2102,6 +2107,57 @@ pub(crate) mod tests {
     fn a_damaged_file_says_so(cx: &mut TestAppContext) {
         let (_, view) = open(cx, b"%PDF-1.7\nnot really".to_vec());
         assert!(view.read_with(cx, |v, _| matches!(v.load, Load::Failed(_))));
+    }
+
+    #[gpui_kit::test]
+    fn a_ready_tool_says_so_and_shows_what_a_click_adds(cx: &mut TestAppContext) {
+        let (h, view) = open(cx, sample_pdf());
+        let hover = |cx: &mut TestAppContext, at| {
+            cx.update_window(h, |_, window, cx| window.pointer_move(at, None, cx))
+                .unwrap();
+            frames(cx, h);
+        };
+        let ghost = |cx: &mut TestAppContext| view.read_with(cx, |v, cx| v.ghost(cx));
+        let words = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.mode_words());
+        let at = on_screen(cx, &view, 0, (300., 400.));
+        hover(cx, at);
+        assert_eq!(words(cx), None, "selecting needs no banner");
+        assert!(ghost(cx).is_none());
+
+        use_tool(cx, h, &view, Tool::Tick);
+        hover(cx, at);
+        assert_eq!(words(cx).map(|w| w.0), Some("Click to add ticks"));
+        let g = ghost(cx).expect("a faint tick under the pointer");
+        assert_eq!(g.kind, Kind::Tick);
+        assert!((g.center[0] - 300.).abs() < 1. && (g.center[1] - 400.).abs() < 1.);
+        // Where the click lands is where the faint one was.
+        click(cx, h, at);
+        assert_eq!(items(cx, &view)[0].center, g.center);
+        // Over an item a press picks it up, so nothing faint shows there.
+        hover(cx, at);
+        assert!(ghost(cx).is_none());
+
+        use_tool(cx, h, &view, Tool::Cross);
+        let there = on_screen(cx, &view, 0, (200., 200.));
+        hover(cx, there);
+        assert_eq!(ghost(cx).map(|g| g.kind), Some(Kind::Cross));
+        assert_eq!(words(cx).map(|w| w.0), Some("Click to add crosses"));
+
+        // Text: typing has its own words.
+        use_tool(cx, h, &view, Tool::Text);
+        let at = on_screen(cx, &view, 0, (200., 500.));
+        hover(cx, at);
+        assert!(matches!(ghost(cx).map(|g| g.kind), Some(Kind::Text { .. })));
+        click(cx, h, at);
+        assert_eq!(words(cx), Some(("Type the text", "Enter", "to finish")));
+        assert!(ghost(cx).is_none(), "nothing faint while typing");
+
+        // Escape stops typing, then the tool, and the banner goes.
+        keys(cx, h, "escape");
+        assert_eq!(words(cx).map(|w| w.0), Some("Click where the text goes"));
+        keys(cx, h, "escape");
+        assert_eq!(view.read_with(cx, |v, _| v.ann.tool), Tool::Select);
+        assert_eq!(words(cx), None);
     }
 
     #[gpui_kit::test]

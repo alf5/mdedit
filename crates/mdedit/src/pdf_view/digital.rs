@@ -74,6 +74,15 @@ pub(super) struct Digital {
     pub just_signed: bool,
 }
 
+/// The box a click at `(x, y)` makes: the usual size, centred there and
+/// kept on a page `pw` by `ph` points.
+fn click_box(x: f32, y: f32, pw: f32, ph: f32) -> [f32; 4] {
+    let (w, h) = (DEFAULT_BOX.0.min(pw), DEFAULT_BOX.1.min(ph));
+    let left = (x - w / 2.).clamp(0., pw - w);
+    let top = (y - h / 2.).clamp(0., ph - h);
+    [left, top, left + w, top + h]
+}
+
 impl PdfView {
     /// Pick the place for a Digital ID signature.
     pub fn start_digital_signing(&mut self, cx: &mut Context<Self>) {
@@ -123,11 +132,7 @@ impl PdfView {
         let (x0, x1) = (p.from.0.min(p.to.0), p.from.0.max(p.to.0));
         let (y0, y1) = (p.from.1.min(p.to.1), p.from.1.max(p.to.1));
         let rect = if x1 - x0 < MIN_DRAG && y1 - y0 < MIN_DRAG {
-            // A click: a box of the usual size there, kept on the page.
-            let (w, h) = (DEFAULT_BOX.0.min(pw), DEFAULT_BOX.1.min(ph));
-            let left = (p.from.0 - w / 2.).clamp(0., pw - w);
-            let top = (p.from.1 - h / 2.).clamp(0., ph - h);
-            [left, top, left + w, top + h]
+            click_box(p.from.0, p.from.1, pw, ph)
         } else {
             [x0, y0, x1.max(x0 + MIN_DRAG), y1.max(y0 + MIN_DRAG)]
         };
@@ -450,12 +455,22 @@ impl PdfView {
                 p.from.1.max(p.to.1),
             ],
             (_, Some(d)) if d.page == page => d.rect,
+            // Before the press: the box a click there would make, faintly.
+            (None, None) if self.ann.tool == Tool::DigitalId => match self.ann.hover {
+                Some((p, x, y)) if p == page => {
+                    let (pw, ph) = layout.sizes[page];
+                    click_box(x, y, pw / layout.scale, ph / layout.scale)
+                }
+                _ => return None,
+            },
             _ => return None,
         };
+        let faint = self.digital.placing.is_none() && self.digital.dialog.is_none();
         let s = layout.scale;
         let accent = cx.theme().primary;
         Some(
             div()
+                .when(faint, |d| d.opacity(0.5))
                 .absolute()
                 .left(px(rect[0] * s))
                 .top(px(rect[1] * s))
@@ -467,17 +482,6 @@ impl PdfView {
                 .bg(accent.opacity(0.08))
                 .into_any_element(),
         )
-    }
-
-    /// A hint while a place for the signature is being picked.
-    pub(super) fn render_digital_hint(&self, cx: &App) -> Option<AnyElement> {
-        (self.ann.tool == Tool::DigitalId && self.digital.dialog.is_none()).then(|| {
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child("Drag a box for the signature, or click · Esc to cancel")
-                .into_any_element()
-        })
     }
 
     /// Keep the dialog's preview up to date.

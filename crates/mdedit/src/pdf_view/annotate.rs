@@ -120,6 +120,9 @@ pub(super) struct Annotations {
     /// Whether changes can be saved into this file.
     pub saveable: Result<(), SaveError>,
     previews: HashMap<u64, (Arc<RenderImage>, bool)>,
+    /// Where the pointer is over a page while a tool is ready (page and
+    /// point on it), for a faint picture of what a click would add.
+    pub hover: Option<(usize, f32, f32)>,
 }
 
 impl Annotations {
@@ -138,6 +141,7 @@ impl Annotations {
             pad: None,
             saveable: Ok(()),
             previews: HashMap::new(),
+            hover: None,
         }
     }
 
@@ -521,6 +525,21 @@ impl PdfView {
     pub(super) fn items_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
         if let Some(layout) = self.layout() {
             let (x, y) = self.column_point(ev.position);
+            let hover = (ev.pressed_button.is_none() && self.ann.tool != Tool::Select)
+                .then(|| layout.on_page(x, y))
+                .flatten()
+                // Over an item a press picks it up instead.
+                .filter(|&(page, px_, py_)| {
+                    !self
+                        .ann
+                        .items
+                        .iter()
+                        .any(|it| it.page == page && it.contains(px_, py_, 2. / layout.scale))
+                });
+            if hover != self.ann.hover {
+                self.ann.hover = hover;
+                cx.notify();
+            }
             if self.digital_mouse_move(&layout, x, y) {
                 cx.notify();
                 return true;
@@ -780,9 +799,11 @@ impl PdfView {
         layout: &Layout,
         pages: std::ops::Range<usize>,
         window: &Window,
+        cx: &App,
     ) {
         let scale = layout.scale * window.scale_factor();
         let editing = self.ann.editing.as_ref().map(|e| e.index);
+        let ghost = self.ghost(cx);
         let previews = &mut self.ann.previews;
         for entry in previews.values_mut() {
             entry.1 = false;
@@ -792,6 +813,14 @@ impl PdfView {
                 continue;
             }
             let key = preview_key(item, scale);
+            if let Some(entry) = previews.get_mut(&key) {
+                entry.1 = true;
+            } else if let Some(img) = item.preview(scale).and_then(to_render_image) {
+                previews.insert(key, (img, true));
+            }
+        }
+        if let Some(item) = ghost {
+            let key = preview_key(&item, scale);
             if let Some(entry) = previews.get_mut(&key) {
                 entry.1 = true;
             } else if let Some(img) = item.preview(scale).and_then(to_render_image) {
@@ -860,7 +889,62 @@ impl PdfView {
         {
             out.push(self.render_handles(item, scale, cx));
         }
+        if let Some(ghost) = self.ghost(cx).filter(|g| g.page == page)
+            && let Some((img_, _)) = self.ann.previews.get(&preview_key(&ghost, dpr_scale))
+        {
+            let b = ghost.bounds();
+            out.push(
+                img(img_.clone())
+                    .absolute()
+                    .left(px(b.x0 * scale))
+                    .top(px(b.y0 * scale))
+                    .w(px(b.width() * scale))
+                    .h(px(b.height() * scale))
+                    .opacity(0.45)
+                    .into_any_element(),
+            );
+        }
         out
+    }
+
+    /// What a click where the pointer is would add, shown faintly so the
+    /// tool that's ready can be seen where it acts.
+    pub(super) fn ghost(&self, cx: &App) -> Option<Item> {
+        let (page, x, y) = self.ann.hover?;
+        if self.ann.editing.is_some()
+            || self.ann.pad.is_some()
+            || self.ann.confirming
+            || self.ann.saveable.is_err()
+            || self.viewing_signed().is_some()
+        {
+            return None;
+        }
+        Some(match self.ann.tool {
+            Tool::Select | Tool::DigitalId => return None,
+            Tool::Tick => Item::new(page, Kind::Tick, (x, y), MARK_SIZE),
+            Tool::Cross => Item::new(page, Kind::Cross, (x, y), MARK_SIZE),
+            Tool::Sign => {
+                let strokes = AppState::try_prefs(cx)?
+                    .signature
+                    .clone()
+                    .filter(|s| !s.is_empty())?;
+                Item::new(page, Kind::Signature { strokes }, (x, y), SIGN_SIZE)
+            }
+            Tool::Text => {
+                // Starting where typed text would.
+                let mut item = Item::new(
+                    page,
+                    Kind::Text {
+                        text: "Text".into(),
+                    },
+                    (x, y),
+                    TEXT_SIZE,
+                );
+                let (w, h) = item.box_size();
+                item.center = [x + w / 2. - 0.1 * TEXT_SIZE, y + h / 2. - 0.6 * TEXT_SIZE];
+                item
+            }
+        })
     }
 
     fn render_typing(
@@ -977,6 +1061,95 @@ impl PdfView {
                 )
             })
             .into_any_element()
+    }
+
+    /// What a click on the pages will do and how to stop, while it isn't
+    /// the usual selecting: `(what, the key that stops, what it does)`.
+    pub(super) fn mode_words(&self) -> Option<(&'static str, &'static str, &'static str)> {
+        if self.ann.editing.is_some() {
+            return Some(("Type the text", "Enter", "to finish"));
+        }
+        if self.ann.pad.is_some() || self.ann.confirming || self.digital.dialog.is_some() {
+            return None;
+        }
+        Some(match self.ann.tool {
+            Tool::Select => return None,
+            Tool::Text => ("Click where the text goes", "Esc", "to stop"),
+            Tool::Tick => ("Click to add ticks", "Esc", "to stop"),
+            Tool::Cross => ("Click to add crosses", "Esc", "to stop"),
+            Tool::Sign => ("Click where your signature goes", "Esc", "to stop"),
+            Tool::DigitalId => ("Drag a box for the signature, or click", "Esc", "to cancel"),
+        })
+    }
+
+    /// The banner saying what a click on the pages will do, beside the
+    /// tool buttons, with a way to stop.
+    pub(super) fn render_mode_hint(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (what, key, stop) = self.mode_words()?;
+        let theme = cx.theme();
+        let (accent, fg, muted, border, bg) = (
+            theme.primary,
+            theme.foreground,
+            theme.muted_foreground,
+            theme.border,
+            theme.background,
+        );
+        Some(
+            div()
+                .id("pdf-mode-hint")
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .h(px(26.))
+                .pl(px(10.))
+                .pr(px(2.))
+                .mr(px(6.))
+                .rounded_full()
+                .bg(accent.opacity(0.14))
+                .border_1()
+                .border_color(accent.opacity(0.55))
+                .text_sm()
+                .text_color(fg)
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(what),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(bg)
+                        .text_xs()
+                        .child(key),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(muted)
+                        .child(stop),
+                )
+                .child(
+                    Button::new("pdf-mode-stop")
+                        .xsmall()
+                        .ghost()
+                        .icon(gpui_kit::component::IconName::Close)
+                        .tooltip("Stop (Esc)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_items(window, cx);
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The tool buttons for the toolbar.

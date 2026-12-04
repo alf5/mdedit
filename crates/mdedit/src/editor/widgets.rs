@@ -14,8 +14,12 @@ use mdedit_core::mermaid::{self, Colors, DrawOptions, fontdb};
 use mdedit_core::syntax::{DiagramKind, WidgetKind};
 use mdedit_core::{math, os};
 
-use super::MarkdownEditor;
+use super::{EditorEvent, MarkdownEditor};
 use crate::theme::{FONT_FILES, MONO_FONT, UI_FONT};
+use crate::viewer::Picture as Viewed;
+use gpui_kit::component::Icon;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::tooltip::Tooltip;
 
 /// A drawn diagram or formula, or why there isn't one.
 pub(crate) type Picture = Result<(Arc<Image>, f32, f32), String>;
@@ -200,6 +204,8 @@ impl MarkdownEditor {
                         .update(cx, |e, cx| e.reveal_offset(start, window, cx))
                         .ok();
                 };
+                let group = SharedString::from(format!("picture-{w}"));
+                let button = self.view_button(w, &group, cx);
                 match self.picture(&src, drawn_by) {
                     Ok((image, w_px, h_px)) if diagram => {
                         let scale = (f32::from(width) / w_px).min(1.0);
@@ -210,7 +216,13 @@ impl MarkdownEditor {
                             .py(px(self.style.size * 0.5))
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, open)
-                            .child(img(image).w(px(w_px * scale)).h(px(h_px * scale)))
+                            .child(
+                                div()
+                                    .relative()
+                                    .group(group.clone())
+                                    .child(img(image).w(px(w_px * scale)).h(px(h_px * scale)))
+                                    .children(button),
+                            )
                             .into_any_element()
                     }
                     // A formula on a card of its own, as ZenNotes sets it.
@@ -225,6 +237,8 @@ impl MarkdownEditor {
                             .on_mouse_down(MouseButton::Left, open)
                             .child(
                                 div()
+                                    .relative()
+                                    .group(group.clone())
                                     .w_full()
                                     .flex()
                                     .justify_center()
@@ -234,7 +248,8 @@ impl MarkdownEditor {
                                     .border_1()
                                     .border_color(c.surface_alt.opacity(0.7))
                                     .bg(c.bg.blend(c.surface.opacity(0.7)))
-                                    .child(img(image).w(px(w_px * scale)).h(px(h_px * scale))),
+                                    .child(img(image).w(px(w_px * scale)).h(px(h_px * scale)))
+                                    .children(button),
                             )
                             .into_any_element()
                     }
@@ -270,13 +285,7 @@ impl MarkdownEditor {
                 size,
             } => {
                 let remote_waiting;
-                // `![[name]]` is found as a wiki link's note is.
-                let found = if wiki {
-                    self.wiki_note(&url)
-                        .map_or(os::ImageRef::Refused, os::ImageRef::Local)
-                } else {
-                    os::resolve_image(&url, self.base_dir.as_deref())
-                };
+                let found = self.image_ref(&url, wiki);
                 let source: Option<ImageSource> = match found {
                     os::ImageRef::Local(path) => {
                         remote_waiting = false;
@@ -298,6 +307,8 @@ impl MarkdownEditor {
                 let line = self.syntax.widgets[w].lines.start;
                 let start = self.syntax.lines[line].range.start;
                 let editor = cx.entity().downgrade();
+                let group = SharedString::from(format!("picture-{w}"));
+                let button = self.view_button(w, &group, cx);
                 let placeholder = {
                     let c = c.clone();
                     let alt = if alt.is_empty() {
@@ -343,6 +354,8 @@ impl MarkdownEditor {
                     .child(match source {
                         // In a rounded frame, as ZenNotes shows an image.
                         Some(s) => div()
+                            .relative()
+                            .group(group.clone())
                             .flex()
                             .rounded(px(14.))
                             .border_1()
@@ -370,11 +383,184 @@ impl MarkdownEditor {
                                     })
                                     .with_fallback(placeholder),
                             )
+                            .children(button)
                             .into_any_element(),
                         None => placeholder(),
                     })
                     .into_any_element()
             }
         }
+    }
+
+    /// Where an image is: `![[name]]` is found as a wiki link's note is.
+    fn image_ref(&mut self, url: &str, wiki: bool) -> os::ImageRef {
+        if wiki {
+            self.wiki_note(url)
+                .map_or(os::ImageRef::Refused, os::ImageRef::Local)
+        } else {
+            os::resolve_image(url, self.base_dir.as_deref())
+        }
+    }
+
+    /// The button that opens widget `w` in the viewer: in its top right
+    /// corner, seen only while the pointer is over it. None in an embed.
+    fn view_button(
+        &self,
+        w: usize,
+        group: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.is_embedded() {
+            return None;
+        }
+        let c = &self.style.colors;
+        let editor = cx.entity().downgrade();
+        Some(
+            div()
+                .id(("view-picture", w))
+                .absolute()
+                .top(px(8.))
+                .right(px(8.))
+                .size(px(26.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(c.bg.opacity(0.92))
+                .border_1()
+                .border_color(c.surface_alt)
+                .text_color(c.muted)
+                .opacity(0.)
+                .group_hover(group.clone(), |s| s.opacity(1.))
+                .hover(|s| s.bg(c.surface))
+                .cursor_pointer()
+                .tooltip(|window, cx| Tooltip::new("View").build(window, cx))
+                // On the press, so the picture under it isn't opened for
+                // editing.
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    editor.update(cx, |e, cx| e.view_picture(w, cx)).ok();
+                })
+                .child(Icon::new(gpui_kit::assets::IconName::Maximize2).xsmall())
+                .into_any_element(),
+        )
+    }
+
+    /// The document's images, diagrams and formulas, in order, for the
+    /// viewer; and where widget `w` is among them.
+    pub(crate) fn pictures(&mut self, w: usize) -> (Vec<Viewed>, usize) {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for i in 0..self.syntax.widgets.len() {
+            let kind = self.syntax.widgets[i].kind.clone();
+            let picture = match kind {
+                WidgetKind::Image { url, alt, wiki, .. } => {
+                    let name = if alt.trim().is_empty() {
+                        url.rsplit(['/', '\\']).next().unwrap_or(&url).to_string()
+                    } else {
+                        alt
+                    };
+                    match self.image_ref(&url, wiki) {
+                        os::ImageRef::Local(path) => Viewed::Image {
+                            source: Resource::Path(path.clone().into()),
+                            file: Some(path),
+                            name,
+                        },
+                        os::ImageRef::Remote(u) if self.allow_remote => Viewed::Image {
+                            source: Resource::Uri(SharedUri::from(u)),
+                            file: None,
+                            name,
+                        },
+                        os::ImageRef::Remote(_) => Viewed::Missing {
+                            name,
+                            why: "Images from the web aren't loaded for this document. Click \
+                                  it in the document to load them."
+                                .into(),
+                        },
+                        os::ImageRef::Refused => Viewed::Missing {
+                            name,
+                            why: "This image can't be shown.".into(),
+                        },
+                    }
+                }
+                WidgetKind::Diagram { body, kind } => {
+                    let (name, stem) = match kind {
+                        DiagramKind::Mermaid => ("Mermaid diagram", "diagram"),
+                        DiagramKind::D2 => ("D2 diagram", "diagram"),
+                        DiagramKind::Plot => ("Plot", "plot"),
+                    };
+                    let src = self.text[body].to_string();
+                    drawn(self.picture(&src, Some(kind)), name, stem)
+                }
+                WidgetKind::Math { body } => {
+                    let src = self.text[body].to_string();
+                    drawn(self.picture(&src, None), "Formula", "formula")
+                }
+                _ => continue,
+            };
+            if i == w {
+                at = out.len();
+            }
+            out.push(picture);
+        }
+        (out, at)
+    }
+
+    /// Open widget `w` in the viewer.
+    pub(crate) fn view_picture(&mut self, w: usize, cx: &mut Context<Self>) {
+        let (pictures, at) = self.pictures(w);
+        if pictures.is_empty() {
+            return;
+        }
+        cx.emit(EditorEvent::View {
+            pictures,
+            at,
+            dir: self.base_dir.clone(),
+        });
+    }
+
+    /// View Image or Diagram: the one at the caret, else the next after
+    /// it, else the first.
+    pub(crate) fn view_at_caret(&mut self, cx: &mut Context<Self>) {
+        let line = self.syntax.line_at(self.sel.head.min(self.text.len()));
+        let is_picture = |k: &WidgetKind| {
+            matches!(
+                k,
+                WidgetKind::Image { .. } | WidgetKind::Diagram { .. } | WidgetKind::Math { .. }
+            )
+        };
+        let widgets = &self.syntax.widgets;
+        let found = widgets
+            .iter()
+            .position(|wd| is_picture(&wd.kind) && wd.lines.contains(&line))
+            .or_else(|| {
+                widgets
+                    .iter()
+                    .position(|wd| is_picture(&wd.kind) && wd.lines.start >= line)
+            })
+            .or_else(|| widgets.iter().position(|wd| is_picture(&wd.kind)));
+        match found {
+            Some(w) => self.view_picture(w, cx),
+            None => cx.emit(EditorEvent::Notice(
+                "There are no images or diagrams in this document.".into(),
+            )),
+        }
+    }
+}
+
+/// A drawing for the viewer, or why there isn't one.
+fn drawn(p: Picture, name: &str, stem: &'static str) -> Viewed {
+    match p {
+        Ok((svg, width, height)) => Viewed::Drawn {
+            svg,
+            width,
+            height,
+            name: name.into(),
+            stem,
+        },
+        Err(why) => Viewed::Missing {
+            name: name.into(),
+            why,
+        },
     }
 }

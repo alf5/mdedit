@@ -58,6 +58,13 @@ pub enum EditorEvent {
     Open(Vec<PathBuf>),
     /// Something to tell the user.
     Notice(String),
+    /// Show these pictures in the viewer, starting at `at`.
+    View {
+        pictures: Vec<crate::viewer::Picture>,
+        at: usize,
+        /// The document's folder, where Save As starts.
+        dir: Option<PathBuf>,
+    },
 }
 
 /// A block drawn on a card, a rounded box behind its rows, in the rendered
@@ -3158,6 +3165,7 @@ impl Render for MarkdownEditor {
                 }),
             )
             .on_action(cx.listener(Self::toggle_source))
+            .on_action(cx.listener(|e, _: &ViewPicture, _, cx| e.view_at_caret(cx)))
             .on_action(cx.listener(Self::fold_at_caret))
             .on_action(cx.listener(Self::unfold_at_caret))
             .on_action(cx.listener(Self::fold_all))

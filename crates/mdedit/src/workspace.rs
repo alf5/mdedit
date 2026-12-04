@@ -29,6 +29,7 @@ use crate::files::{FilesEvent, FilesPanel};
 use crate::pdf_view::{PdfView, SignatureList};
 use crate::state::AppState;
 use crate::theme;
+use crate::viewer::{Picture, Viewer, ViewerEvent};
 use mdedit_core::watch::{self, Watch};
 
 /// The sidebar is dragged no narrower than this, and leaves the panes at
@@ -132,6 +133,8 @@ pub struct Workspace {
     quit_discarded: HashSet<EntityId>,
     /// Notices files changed on disk underneath their tabs.
     watch: Watch,
+    /// The picture viewer, while open, and what had focus before it.
+    viewer: Option<(Entity<Viewer>, Option<FocusHandle>, Subscription)>,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
 }
@@ -231,6 +234,7 @@ impl Workspace {
             pending: None,
             quit_discarded: HashSet::new(),
             watch,
+            viewer: None,
             _subs: subs,
             _tasks: vec![ipc, changes],
         };
@@ -304,6 +308,37 @@ impl Workspace {
         }
     }
 
+    /// Show `pictures` over the window, starting at `at`.
+    pub(crate) fn open_viewer(
+        &mut self,
+        pictures: Vec<Picture>,
+        at: usize,
+        dir: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let back_to = window.focused(cx);
+        let viewer = cx.new(|cx| Viewer::new(pictures, at, dir, cx));
+        let sub = cx.subscribe_in(&viewer, window, |this, _, ev: &ViewerEvent, window, cx| {
+            let ViewerEvent::Close = ev;
+            this.close_viewer(window, cx);
+        });
+        let focus = viewer.read(cx).focus.clone();
+        focus.focus(window, cx);
+        self.viewer = Some((viewer, back_to, sub));
+        cx.notify();
+    }
+
+    fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((viewer, back_to, _)) = self.viewer.take() {
+            viewer.update(cx, |v, cx| v.release(window, cx));
+            if let Some(f) = back_to {
+                f.focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
     fn add_doc(&mut self, doc: Entity<DocView>, window: &mut Window, cx: &mut Context<Self>) {
         self._subs.push(
             cx.subscribe_in(&doc, window, |this, doc, ev: &DocEvent, window, cx| {
@@ -322,6 +357,9 @@ impl Workspace {
                     }
                     DocEvent::Sign { save_as } => this.sign_doc(doc.clone(), *save_as, window, cx),
                     DocEvent::ManageIds => this.manage_ids(window, cx),
+                    DocEvent::View { pictures, at, dir } => {
+                        this.open_viewer(pictures.clone(), *at, dir.clone(), window, cx)
+                    }
                     DocEvent::ShowSignatures => {
                         this.sidebar_tab = SidebarTab::Signatures;
                         if !this.sidebar_open {
@@ -2566,6 +2604,7 @@ impl Render for Workspace {
                     ),
             )
             .child(self.render_status_bar(cx))
+            .when_some(self.viewer.as_ref(), |d, (v, _, _)| d.child(v.clone()))
     }
 }
 
@@ -3187,6 +3226,76 @@ mod tests {
         );
         let recent = cx.update(|cx| AppState::prefs(cx).recent.clone());
         assert_eq!(recent.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn pictures_open_in_the_viewer_to_zoom_step_and_close(cx: &mut TestAppContext) {
+        let (h, ws) = setup(cx);
+        let dir = scratch("viewer");
+        image::RgbaImage::from_pixel(40, 20, image::Rgba([0, 128, 255, 255]))
+            .save(dir.join("dot.png"))
+            .unwrap();
+        std::fs::write(
+            dir.join("a.md"),
+            "# Pictures\n\n![A dot](dot.png)\n\n```mermaid\ngraph TD\n  A --> B\n```\n\n$$x^2$$\n",
+        )
+        .unwrap();
+        cx.update_window(h, |_, window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_paths(vec![dir.join("a.md")], window, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let shown = |cx: &mut TestAppContext| {
+            ws.read_with(cx, |ws, cx| {
+                ws.viewer.as_ref().map(|(v, _, _)| v.read(cx).shown())
+            })
+        };
+        assert_eq!(shown(cx), None);
+
+        // View Image or Diagram, with the caret at the top: the first.
+        cx.update_window(h, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        act(cx, h, crate::actions::ViewPicture);
+        assert_eq!(shown(cx), Some((0, 3, "A dot".into(), None)));
+        cx.update_window(h, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        act(cx, h, ViewerZoomIn);
+        let zoomed = shown(cx).unwrap().3.unwrap();
+        // The dot fits at 100% (never more for an image); one step in.
+        assert!((zoomed - 1.25).abs() < 1e-4, "{zoomed}");
+        act(cx, h, ViewerFit);
+        assert_eq!(shown(cx).unwrap().3, None);
+
+        // The arrow keys step through the others, and stop at the ends.
+        cx.update_window(h, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("left", cx);
+            window.press("right", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(shown(cx), Some((1, 3, "Mermaid diagram".into(), None)));
+        act(cx, h, ViewerNext);
+        act(cx, h, ViewerNext);
+        assert_eq!(shown(cx), Some((2, 3, "Formula".into(), None)));
+
+        // Esc closes it, and the text has the keys again.
+        cx.update_window(h, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(shown(cx), None);
+        type_into_active(cx, h, &ws, "!");
+        let text = ws.read_with(cx, |ws, cx| {
+            let doc = ws.active_doc().unwrap().read(cx);
+            doc.markdown().unwrap().read(cx).text().to_string()
+        });
+        assert!(text.starts_with("!# Pictures"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -7903,6 +7903,7 @@ dependencies = [
  "mdedit-pdf",
  "p521 0.13.3",
  "pdf-writer",
+ "resvg 0.46.0",
  "rustls",
  "rustls-graviola",
  "sha2 0.10.9",

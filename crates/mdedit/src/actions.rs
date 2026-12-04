@@ -43,6 +43,15 @@ gpui_kit::actions!(
         PdfZoomIn,
         PdfZoomOut,
         PdfFitWidth,
+        ViewerClose,
+        ViewerPrev,
+        ViewerNext,
+        ViewerZoomIn,
+        ViewerZoomOut,
+        ViewerFit,
+        ViewerActualSize,
+        ViewerCopy,
+        ViewerSave,
     ]
 );
 
@@ -107,6 +116,7 @@ gpui_kit::actions!(
         InsertPlot,
         InsertMath,
         ToggleSource,
+        ViewPicture,
         FoldAtCaret,
         UnfoldAtCaret,
         FoldAll,
@@ -270,6 +280,29 @@ pub fn bind_keys(cx: &mut App) {
         bind(cx, "cmd-alt-f", FindReplace, Some("DocView"));
     } else {
         bind(cx, "ctrl-h", FindReplace, Some("DocView"));
+    }
+
+    // The picture viewer, over the window.
+    let viewer = Some("ImageViewer");
+    for (keys, action) in [
+        ("escape", Box::new(ViewerClose) as Box<dyn Action>),
+        ("left", Box::new(ViewerPrev)),
+        ("right", Box::new(ViewerNext)),
+        ("=", Box::new(ViewerZoomIn)),
+        ("+", Box::new(ViewerZoomIn)),
+        ("shift-=", Box::new(ViewerZoomIn)),
+        ("secondary-=", Box::new(ViewerZoomIn)),
+        ("secondary-+", Box::new(ViewerZoomIn)),
+        ("-", Box::new(ViewerZoomOut)),
+        ("secondary--", Box::new(ViewerZoomOut)),
+        ("0", Box::new(ViewerFit)),
+        ("secondary-0", Box::new(ViewerFit)),
+        ("1", Box::new(ViewerActualSize)),
+        ("secondary-c", Box::new(ViewerCopy)),
+        ("secondary-s", Box::new(ViewerSave)),
+        ("secondary-shift-s", Box::new(ViewerSave)),
+    ] {
+        bind_boxed(cx, keys, action, viewer);
     }
 
     // The PDF viewer reuses the editor's movement, copy and find commands.

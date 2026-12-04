@@ -71,6 +71,12 @@ pub enum DocEvent {
     },
     /// The Digital IDs in the settings were asked for.
     ManageIds,
+    /// Show these pictures in the viewer, starting at `at`.
+    View {
+        pictures: Vec<crate::viewer::Picture>,
+        at: usize,
+        dir: Option<PathBuf>,
+    },
 }
 
 /// What to do about a file that changed underneath its tab.
@@ -277,6 +283,13 @@ impl DocView {
                     }
                     EditorEvent::Open(paths) => return cx.emit(DocEvent::Open(paths.clone())),
                     EditorEvent::Notice(m) => return cx.emit(DocEvent::Notice(m.clone())),
+                    EditorEvent::View { pictures, at, dir } => {
+                        return cx.emit(DocEvent::View {
+                            pictures: pictures.clone(),
+                            at: *at,
+                            dir: dir.clone(),
+                        });
+                    }
                     _ => {}
                 }
                 // Escape in the text closes the search too.

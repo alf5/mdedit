@@ -308,6 +308,26 @@ Arch, Wayland, RADV Vulkan). Kept here so later milestones don't relearn them.
   (`/SubFilter /ETSI.RFC3161`, an invisible widget on page 1). It runs
   automatically after signing with trusted time, best effort.
 
+## The picture viewer (after 2.3)
+
+- `viewer.rs`: an entity the workspace draws over everything
+  (`Workspace::viewer`), opened by `EditorEvent::View` → `DocEvent::View`
+  with the document's pictures (`MarkdownEditor::pictures`, widgets in
+  order: images, diagrams, display formulas). Its keys are actions in the
+  `ImageViewer` context, which beats `Workspace` for the same keys.
+- The hover button is a child of each widget, `group_hover` on the
+  picture's frame; it acts on the mouse *press* and stops propagation, as
+  the widget's own click-to-edit does, so the editor never sees it.
+- **Sharp diagrams**: GPUI rasterises an `Image` SVG once at 2× and scales
+  that, so past 2 device pixels per unit the part in view (plus a quarter
+  each side, at most 8192 px) is drawn with resvg 0.46 (GPUI's own, so
+  no new crates) in the background and laid over it. One drawing at a
+  time; a stale one is redrawn when it finishes. Replaced drawings are
+  `drop_image`d, or GPUI's atlas keeps them.
+- Images use GPUI's asset cache (`use_asset::<ImgResourceLoader>`) for
+  their size and pixels; Copy encodes those as PNG (`image` with `png`,
+  which GPUI already enables).
+
 ## https and the EU trusted lists (after 2.2)
 
 - **https** is rustls 0.23 (no default features; `std`, `tls12`) with

@@ -23,6 +23,7 @@ mod state;
 mod theme;
 mod timestamp;
 mod trusted;
+mod viewer;
 mod workspace;
 
 use std::path::PathBuf;

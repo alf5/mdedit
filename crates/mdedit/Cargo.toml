@@ -30,10 +30,12 @@ tempfile = "3"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 hayro = "0.9"
 # Hands drawn PDF pages to GPUI as raw pixels.
-image = { version = "0.25", default-features = false }
-# Asks a timestamp service for trusted time, when signing asks for it.
-# Plain http only: timestamps are signed, and TLS would bring ring's C.
-# https through rustls with graviola's cryptography (Rust and formally
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Draws a diagram again, sharp, when the picture viewer zooms in. GPUI
+# already uses this version, so it adds nothing to the build.
+resvg = { version = "0.46", default-features = false }
+# Asks a timestamp service for trusted time, issuers about revocation, and
+# fetches the EU trusted lists. https through rustls with graviola's cryptography (Rust and formally
 # verified assembly, no C), and Mozilla's roots compiled in.
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }

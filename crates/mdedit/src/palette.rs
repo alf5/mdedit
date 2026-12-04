@@ -92,6 +92,7 @@ fn commands(markdown: bool) -> Groups {
                 entry("Live: Markdown at the Caret", SetMode { mode: Mode::Live }),
                 entry("Source", SetMode { mode: Mode::Source }),
                 entry("Toggle Markdown Source", ToggleSource),
+                entry("View Image or Diagram", ViewPicture),
                 entry("Fold", FoldAtCaret),
                 entry("Unfold", UnfoldAtCaret),
                 entry("Fold All", FoldAll),

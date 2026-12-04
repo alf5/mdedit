@@ -105,10 +105,12 @@ signature, and sign with a Digital ID, checking the signatures others made.
   - **Network shares and other schemes** are never loaded.
 - **The viewer**: point at an image, diagram or display formula and a
   button appears in its corner (or use **View Image or Diagram** in the
-  command palette). It opens the picture over the window.
+  command palette). It opens the picture over the window, whole: a large
+  one scaled down, a small one at its own size.
   - Zoom with the wheel, a pinch, `+` and `-`, or the toolbar; drag to pan;
-    double-click switches between fitting the window and 100%. `0` fits,
-    `1` shows actual size.
+    double-click switches between filling the window and 100%. **Fit**
+    (`0`) fills the window, enlarging a small picture; `1` shows actual
+    size.
   - Diagrams and formulas stay sharp at any zoom.
   - `←` and `→` step through the document's other pictures.
   - **Copy Image** (`Ctrl/Cmd+C`) copies it as a PNG. **Save As…**

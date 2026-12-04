@@ -27,6 +27,12 @@ const MIN_ZOOM: f32 = 0.05;
 const MAX_ZOOM: f32 = 16.;
 /// One step of the zoom buttons, keys and mouse wheel.
 const STEP: f32 = 1.25;
+/// How many lines GPUI reports for one wheel notch: 3 on Linux and
+/// Windows, where it follows the system's lines-per-notch, about 1 on macOS.
+#[cfg(target_os = "macos")]
+const LINES_PER_NOTCH: f32 = 1.;
+#[cfg(not(target_os = "macos"))]
+const LINES_PER_NOTCH: f32 = 3.;
 /// The most pixels drawn at once for a sharp diagram.
 const MAX_SHARP: f32 = 8192.;
 
@@ -74,7 +80,6 @@ struct Layout {
     area: Bounds<Pixels>,
     /// The picture's size at 100%.
     natural: Size<f32>,
-    fit: f32,
     scale: f32,
 }
 
@@ -121,8 +126,11 @@ struct Drag {
 pub struct Viewer {
     pictures: Vec<Picture>,
     at: usize,
-    /// None fits the picture to the window.
+    /// None shows the picture whole: as it opened, or filling the window.
     zoom: Option<f32>,
+    /// Fill the window when zoom is None, even past 100%: Fit asks for
+    /// this; opening shows a small picture at its own size.
+    fill: bool,
     /// Where the picture's middle is, from the middle of the space.
     offset: Point<Pixels>,
     drag: Option<Drag>,
@@ -157,6 +165,7 @@ impl Viewer {
             pictures,
             at,
             zoom: None,
+            fill: false,
             offset: Point::default(),
             drag: None,
             layout: None,
@@ -174,6 +183,12 @@ impl Viewer {
     pub fn shown(&self) -> (usize, usize, String, Option<f32>) {
         let name = self.picture().map_or("", Picture::name).to_string();
         (self.at, self.pictures.len(), name, self.zoom)
+    }
+
+    /// The scale last drawn at.
+    #[cfg(test)]
+    pub fn scale(&self) -> Option<f32> {
+        self.layout.map(|l| l.scale)
     }
 
     fn picture(&self) -> Option<&Picture> {
@@ -199,10 +214,12 @@ impl Viewer {
         }
     }
 
-    /// The scale that fits the picture in `area`: never past 100% for an
-    /// image (its pixels would only grow), twice that for a drawing.
+    /// The scale that shows the whole picture in `area`. When it opens
+    /// (`fill` false) that stops at 100% for an image, whose pixels would
+    /// only grow, and at 200% for a drawing; Fit fills the space.
     fn fit(&self, area: Bounds<Pixels>, natural: Size<f32>) -> f32 {
         let most = match self.picture() {
+            _ if self.fill => MAX_ZOOM,
             Some(Picture::Drawn { .. }) => 2.,
             _ => 1.,
         };
@@ -261,6 +278,7 @@ impl Viewer {
 
     fn fit_window(&mut self, cx: &mut Context<Self>) {
         self.zoom = None;
+        self.fill = true;
         self.offset = Point::default();
         cx.notify();
     }
@@ -272,6 +290,7 @@ impl Viewer {
         }
         self.at = to as usize;
         self.zoom = None;
+        self.fill = false;
         self.offset = Point::default();
         if let Some(old) = self.sharp.take() {
             self.to_drop.push(old.image);
@@ -495,8 +514,10 @@ impl Viewer {
 
     fn on_wheel(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         match e.delta {
-            // A mouse wheel zooms.
-            ScrollDelta::Lines(d) => self.zoom_by(STEP.powf(d.y), Some(e.position), cx),
+            // A mouse wheel zooms, a notch as far as a click on + or -.
+            ScrollDelta::Lines(d) => {
+                self.zoom_by(STEP.powf(d.y / LINES_PER_NOTCH), Some(e.position), cx)
+            }
             // A trackpad pans, or zooms with Ctrl/Cmd held (as a pinch
             // arrives on some systems).
             ScrollDelta::Pixels(d) if e.modifiers.platform || e.modifiers.control => {
@@ -517,11 +538,11 @@ impl Viewer {
         let Some(l) = self.layout else { return };
         let on_picture = self.placed(&l, l.scale).contains(&e.position);
         if e.click_count == 2 && on_picture {
-            // Double-click: between fitted and 100%.
-            if self.zoom.is_none() || (l.scale - l.fit).abs() < 1e-3 {
-                self.zoom_to(1., Some(e.position), cx);
-            } else {
+            // Double-click: between 100% and filling the window.
+            if (l.scale - 1.).abs() < 1e-3 {
                 self.fit_window(cx);
+            } else {
+                self.zoom_to(1., Some(e.position), cx);
             }
             self.drag = None;
             return;
@@ -679,7 +700,6 @@ impl Render for Viewer {
                 let l = Layout {
                     area,
                     natural,
-                    fit,
                     scale,
                 };
                 self.clamp(&l, scale);

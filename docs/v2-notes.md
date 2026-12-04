@@ -327,6 +327,11 @@ Arch, Wayland, RADV Vulkan). Kept here so later milestones don't relearn them.
 - Images use GPUI's asset cache (`use_asset::<ImgResourceLoader>`) for
   their size and pixels; Copy encodes those as PNG (`image` with `png`,
   which GPUI already enables).
+- **Scale**: `zoom: None` shows the whole picture, recomputed as the window
+  changes. On opening that stops at 100% (200% for a drawing); Fit sets
+  `fill` and enlarges to the window. A wheel notch zooms by one `STEP`:
+  GPUI reports a notch as 3 lines on Linux and Windows, about 1 on macOS
+  (`LINES_PER_NOTCH`), and fractions from fine-grained wheels add up.
 
 ## https and the EU trusted lists (after 2.2)
 

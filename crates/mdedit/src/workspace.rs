@@ -3266,8 +3266,31 @@ mod tests {
         let zoomed = shown(cx).unwrap().3.unwrap();
         // The dot fits at 100% (never more for an image); one step in.
         assert!((zoomed - 1.25).abs() < 1e-4, "{zoomed}");
+        // A wheel notch (3 lines here) zooms as far as one click of +.
+        cx.update_window(h, |_, window, cx| {
+            window.render_frame(cx);
+            let middle = window.viewport_size().center();
+            window.dispatch_event(
+                gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                    position: middle,
+                    delta: gpui::ScrollDelta::Lines(gpui::point(0., 3.)),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        let notched = shown(cx).unwrap().3.unwrap();
+        assert!((notched - 1.25 * 1.25).abs() < 1e-3, "{notched}");
+        // Fit fills the window, past 100% for this small dot.
         act(cx, h, ViewerFit);
         assert_eq!(shown(cx).unwrap().3, None);
+        cx.update_window(h, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let filled = ws.read_with(cx, |ws, cx| {
+            ws.viewer.as_ref().and_then(|(v, _, _)| v.read(cx).scale())
+        });
+        assert!(filled.is_some_and(|s| s > 2.), "{filled:?}");
 
         // The arrow keys step through the others, and stop at the ends.
         cx.update_window(h, |_, window, cx| {

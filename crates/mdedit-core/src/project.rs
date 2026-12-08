@@ -18,6 +18,9 @@ pub const IMAGE_LIMIT: u64 = 16 * 1024 * 1024;
 /// A PDF is only viewed too, and is read a page at a time once open; scanned
 /// books run to hundreds of megabytes, which is still fine to hold.
 pub const PDF_LIMIT: u64 = 512 * 1024 * 1024;
+/// Word documents and spreadsheets are shown, not edited, but unpack to
+/// far more than they hold on disk.
+pub const OFFICE_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// One row of the tree. Directories are not recursed into here — the tree
 /// asks for a directory's children when it is expanded, so opening a folder
@@ -63,6 +66,10 @@ pub enum Content {
     Binary(Vec<u8>),
     /// A PDF, for the viewer.
     Pdf(Vec<u8>),
+    /// A Word document, shown typeset.
+    Word(Vec<u8>),
+    /// A spreadsheet, shown as a grid.
+    Sheet(Vec<u8>),
     /// Past the limit for its kind; the tab says so rather than pretending
     /// the file is empty.
     Oversized,
@@ -76,6 +83,8 @@ impl Content {
             Content::Image { .. } => "image",
             Content::Binary(_) => "binary",
             Content::Pdf(_) => "pdf",
+            Content::Word(_) => "word",
+            Content::Sheet(_) => "sheet",
             Content::Oversized => "oversized",
         }
     }
@@ -121,6 +130,19 @@ pub fn image_mime(path: &Path) -> Option<&'static str> {
 
 pub fn is_pdf_ext(path: &Path) -> bool {
     ext_of(path) == "pdf"
+}
+
+/// Word documents mdedit can show (the old binary .doc isn't one).
+pub fn is_word_ext(path: &Path) -> bool {
+    matches!(ext_of(path).as_str(), "docx" | "docm" | "dotx" | "dotm")
+}
+
+/// Spreadsheets mdedit can show.
+pub fn is_sheet_ext(path: &Path) -> bool {
+    matches!(
+        ext_of(path).as_str(),
+        "xlsx" | "xlsm" | "xltx" | "xltm" | "xlsb" | "xls" | "ods"
+    )
 }
 
 /// The `%PDF-` header. The format allows it anywhere in the first kilobyte,
@@ -172,6 +194,20 @@ pub fn read_any(path: &Path) -> Result<AnyFile, String> {
         }
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         return Ok(file(Content::Image { bytes, mime }));
+    }
+
+    let (word, sheet) = (is_word_ext(path), is_sheet_ext(path));
+    if word || sheet {
+        if size > OFFICE_LIMIT {
+            return Ok(file(Content::Oversized));
+        }
+        // Whatever is inside, the viewer says what's wrong with it.
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        return Ok(file(if word {
+            Content::Word(bytes)
+        } else {
+            Content::Sheet(bytes)
+        }));
     }
 
     if is_pdf_ext(path) {
@@ -361,6 +397,10 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("h.pdf"), b"<html>Not found</html>").unwrap();
+        std::fs::write(dir.join("i.docx"), b"PK\x03\x04").unwrap();
+        std::fs::write(dir.join("j.XLSX"), b"PK\x03\x04").unwrap();
+        // The old binary Word format isn't shown as a document.
+        std::fs::write(dir.join("k.doc"), [0xD0u8, 0xCF, 0x11, 0xE0, 0]).unwrap();
 
         assert_eq!(
             read_any(&dir.join("a.md")).unwrap().content.kind(),
@@ -377,6 +417,18 @@ mod tests {
             "markdown"
         );
         assert_eq!(read_any(&dir.join("h.pdf")).unwrap().content.kind(), "text");
+        assert_eq!(
+            read_any(&dir.join("i.docx")).unwrap().content.kind(),
+            "word"
+        );
+        assert_eq!(
+            read_any(&dir.join("j.XLSX")).unwrap().content.kind(),
+            "sheet"
+        );
+        assert_eq!(
+            read_any(&dir.join("k.doc")).unwrap().content.kind(),
+            "binary"
+        );
         let img = read_any(&dir.join("d.png")).unwrap();
         assert_eq!(img.name, "d.png");
         assert!(matches!(

@@ -2,8 +2,9 @@
 //!
 //! What a file *is* decides what it gets: markdown gets the live-preview
 //! editor, other text a code editor, images are shown, PDFs get the viewer,
-//! binaries get the hex editor, and a file past its size limit says so rather than pretending to
-//! be empty.
+//! Word documents are typeset into it, spreadsheets get a grid, binaries get
+//! the hex editor, and a file past its size limit says so rather than
+//! pretending to be empty.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,8 +23,10 @@ use crate::editor::{EditorEvent, MarkdownEditor};
 use crate::hex_view::{HexEvent, HexView};
 use crate::pdf_view::{PdfEvent, PdfView};
 use crate::settings::SettingsPage;
+use crate::sheet_view::{SheetEvent, SheetView};
 use crate::state::AppState;
 use crate::theme::{MONO_FONT, UI_FONT};
+use crate::word_view::{WordEvent, WordView};
 
 pub enum Body {
     Markdown {
@@ -42,6 +45,15 @@ pub enum Body {
     },
     Hex(Entity<HexView>),
     Pdf(Entity<PdfView>),
+    /// Shown, never saved.
+    Word {
+        view: Entity<WordView>,
+        size: u64,
+    },
+    Sheet {
+        view: Entity<SheetView>,
+        size: u64,
+    },
     Oversized {
         size: u64,
     },
@@ -71,6 +83,8 @@ pub enum DocEvent {
     },
     /// The Digital IDs in the settings were asked for.
     ManageIds,
+    /// Open a markdown copy of this Word document.
+    EditAsMarkdown(Arc<Vec<u8>>),
     /// Show these pictures in the viewer, starting at `at`.
     View {
         pictures: Vec<crate::viewer::Picture>,
@@ -114,6 +128,8 @@ impl Focusable for DocView {
             Body::Text { editor, .. } => editor.focus_handle(cx),
             Body::Hex(hex) => hex.focus_handle(cx),
             Body::Pdf(pdf) => pdf.focus_handle(cx),
+            Body::Word { view, .. } => view.focus_handle(cx),
+            Body::Sheet { view, .. } => view.focus_handle(cx),
             Body::Settings(page) => page.focus_handle(cx),
             _ => self.focus.clone(),
         }
@@ -214,8 +230,39 @@ impl DocView {
                         PdfEvent::ShowSignatures => cx.emit(DocEvent::ShowSignatures),
                         PdfEvent::Sign { save_as } => cx.emit(DocEvent::Sign { save_as: *save_as }),
                         PdfEvent::ManageIds => cx.emit(DocEvent::ManageIds),
+                        PdfEvent::Convert => {}
                     }));
                 Body::Pdf(pdf)
+            }
+            Content::Word(bytes) => {
+                let view = cx.new(|cx| WordView::new(bytes, file.name.clone(), window, cx));
+                doc._subs
+                    .push(cx.subscribe(&view, |_, view, ev: &WordEvent, cx| match ev {
+                        WordEvent::Changed => {
+                            cx.emit(DocEvent::Changed);
+                            cx.notify();
+                        }
+                        WordEvent::EditAsMarkdown => {
+                            let bytes = Arc::new(view.read(cx).bytes().to_vec());
+                            cx.emit(DocEvent::EditAsMarkdown(bytes));
+                        }
+                    }));
+                Body::Word {
+                    view,
+                    size: file.size,
+                }
+            }
+            Content::Sheet(bytes) => {
+                let view = cx.new(|cx| SheetView::new(bytes, cx));
+                doc._subs
+                    .push(cx.subscribe(&view, |_, _, _: &SheetEvent, cx| {
+                        cx.emit(DocEvent::Changed);
+                        cx.notify();
+                    }));
+                Body::Sheet {
+                    view,
+                    size: file.size,
+                }
             }
             Content::Oversized => Body::Oversized { size: file.size },
         };
@@ -238,6 +285,36 @@ impl DocView {
         };
         pdf.update(cx, |p, cx| p.reload(bytes, cx));
         self.stale = false;
+        cx.notify();
+        true
+    }
+
+    /// Shown, never edited: a change on disk is simply shown.
+    pub fn is_view_only(&self) -> bool {
+        matches!(self.body, Body::Word { .. } | Body::Sheet { .. })
+    }
+
+    /// A Word document or spreadsheet changed on disk: show the new one in
+    /// place. False if the file isn't the same kind any more.
+    pub fn reload_view(
+        &mut self,
+        file: AnyFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match (&mut self.body, file.content) {
+            (Body::Word { view, size }, Content::Word(bytes)) => {
+                *size = file.size;
+                view.update(cx, |v, cx| v.reload(bytes, window, cx));
+            }
+            (Body::Sheet { view, size }, Content::Sheet(bytes)) => {
+                *size = file.size;
+                view.update(cx, |v, cx| v.reload(bytes, cx));
+            }
+            _ => return false,
+        }
+        self.stale = false;
+        cx.emit(DocEvent::Changed);
         cx.notify();
         true
     }
@@ -673,6 +750,24 @@ impl DocView {
                 }
                 facts
             }
+            Body::Word { view, size } => {
+                let mut facts = vec![project::human_size(*size).into()];
+                if let Some(n) = view.read(cx).pdf().and_then(|p| p.read(cx).page_count()) {
+                    facts.push(if n == 1 {
+                        "1 page".into()
+                    } else {
+                        format!("{n} pages").into()
+                    });
+                }
+                facts.push("Read-only".into());
+                facts
+            }
+            Body::Sheet { view, size } => {
+                let mut facts = vec![project::human_size(*size).into()];
+                facts.extend(view.read(cx).facts());
+                facts.push("Read-only".into());
+                facts
+            }
             Body::Oversized { size } => vec![project::human_size(*size).into()],
             Body::Settings(_) => Vec::new(),
         }
@@ -744,6 +839,8 @@ impl Render for DocView {
                 .child("mdedit can't display this kind of image."),
             Body::Hex(hex) => page.child(hex.clone()),
             Body::Pdf(pdf) => page.child(pdf.clone()),
+            Body::Word { view, .. } => page.child(view.clone()),
+            Body::Sheet { view, .. } => page.child(view.clone()),
             Body::Settings(settings) => page.child(settings.clone()),
             Body::Oversized { size } => {
                 page.flex()
@@ -757,7 +854,7 @@ impl Render for DocView {
                         project::human_size(*size)
                     )))
                     .child(div().text_color(muted).child(
-                        "mdedit opens text and binaries up to 1 MB, images up to 16 MB and PDFs up to 512 MB.",
+                        "mdedit opens text and binaries up to 1 MB, images up to 16 MB, Word documents and spreadsheets up to 64 MB, and PDFs up to 512 MB.",
                     ))
             }
         };

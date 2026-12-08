@@ -13,3 +13,5 @@ pulldown-cmark = { version = "0.13", default-features = false }
 typst = "0.15.1"
 typst-pdf = "0.15.1"
 typst-layout = "0.15.1"
+roxmltree = "0.21"
+zip = { version = "2", default-features = false, features = ["deflate"] }

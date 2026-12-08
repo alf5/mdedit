@@ -333,6 +333,76 @@ Arch, Wayland, RADV Vulkan). Kept here so later milestones don't relearn them.
   GPUI reports a notch as 3 lines on Linux and Windows, about 1 on macOS
   (`LINES_PER_NOTCH`), and fractions from fine-grained wheels add up.
 
+## Word documents and spreadsheets (after 2.4)
+
+Both are read-only tabs (`Body::Word`, `Body::Sheet`): `can_save` and
+`can_save_as` are false, `disk_bytes` is `None`, and a change on disk is
+shown at once (`DocView::reload_view`), keeping the place.
+
+- **Word: our own reader, typeset by Typst** (`mdedit-pdf/src/docx.rs`,
+  shown by `word_view.rs` in a `PdfView::read_only`). No Rust crate lays a
+  Word document out; the readers give a tree that would still have to be
+  typeset. So the XML is read with roxmltree and zip, already in the
+  build, and written out as Typst for the PDF path we already have.
+  - Every piece of text goes in as a string literal (`lit`), never as
+    markup. Each paragraph is a `#block`, and spacing is `#v(.., weak:
+    true)` with after + before added as Word does. Typst allows page and
+    column breaks only at the top level, so paragraphs are split there.
+  - **Nesting**: Typst stops at 64 levels of show rules, and a table costs
+    about four. Tables nest 8 deep (`MAX_TABLES`); deeper ones lay their
+    cells out one after another. Everything nests at most 12 (`MAX_DEPTH`).
+    Reading recurses too, and a crafted file nests thousands deep (POI's
+    `deep-table-cell.docx` overflowed the stack). So tables past 64,
+    hyperlinks, fields and content controls past 64, and wrappers past 64
+    are left out (`MAX_NESTING`).
+  - Equations (OMML) become Typst maths and need a maths font: STIX Two
+    Math from latex-rust (`mdedit_core::math::MATH_FONT`).
+  - **Fonts**: Typst only falls back to fonts it was given, so the system
+    fonts the document names are loaded from the shared fontdb, with
+    same-width stand-ins (`font_list`) and script fallbacks for CJK,
+    Arabic, Hebrew, Thai and Devanagari.
+  - **Safety**: parts are capped as they unpack (`PART_LIMIT`,
+    `TOTAL_LIMIT`), DTDs are refused, links are http, https or mailto only,
+    and an OLE file (encrypted, or an old `.doc`) is told apart from a
+    damaged one.
+- **Spreadsheets: calamine 0.40** for values, styles and merged cells. The
+  layout it doesn't expose (column widths, row heights, hidden rows and
+  columns, frozen panes, grid lines) is read from each sheet's XML with
+  quick-xml (`sheet.rs`). Number formats are ours (`numfmt.rs`), and the
+  built-in ids use our table, because calamine writes 14 as `mm-dd-yy`.
+  - `open_workbook_auto_from_rs` tries every format and reports only
+    "Cannot detect file format". `sheet::open` picks the reader from the
+    contents (OLE, or which workbook part the zip holds), so a damaged or
+    encrypted file says what is wrong. A sheet that fails to read becomes a
+    tab with the reason; the others still show.
+  - A sheet stops at 4 million cells (`MAX_CELLS`) and says so.
+- **`sheet_view.rs`** draws only the cells in view. The cells that scroll
+  are an `overflow_scroll` area sized to the sheet. The frozen panes and
+  the headers are overlays offset by the scroll handle's offset at render.
+  Paint order is grid lines, fills, borders, text, then the selection.
+  Borders sit on the grid line, so neighbours' borders share it.
+  - **Fonts**: column widths are counted in the default font's digits, so
+    a font that falls back to Inter is sized so its digits are as wide as
+    the real font's (`Grid::fit_fonts`). Numbers that don't fit are
+    measured with `layout_line` and show as `####`.
+  - The selection is a fixed blue: the sheet is white whatever the theme.
+- **GPUI: `cx.notify()` while a frame is being drawn is lost**, and so is
+  `window.refresh()`. A canvas that measures its bounds in prepaint must
+  ask for the next frame with `window.on_next_frame(.. notify ..)`.
+  Otherwise a tab first shown after it was opened stayed blank: at start
+  there are enough other frames to hide it. `PdfView`'s measure had the
+  same flaw.
+- **Corpus**: Apache POI's test data. 114 of 130 `.docx` typeset; the rest
+  are fuzzer-made or truncated (13), encrypted (2) or an XML-entity attack,
+  and say so. 748 of 798
+  workbooks read; the rest are password-protected, damaged, or Excel 3/4,
+  which calamine doesn't read. Every one of the 71 docx-rs fixtures
+  typesets.
+  Run them with `DOCX_DIR=… cargo test -p mdedit-pdf --release --lib
+  every_sample_typesets -- --ignored --nocapture` and `XLSX_DIR=… cargo test
+  -p mdedit-core --release --lib every_sample_reads -- --ignored
+  --nocapture`.
+
 ## https and the EU trusted lists (after 2.2)
 
 - **https** is rustls 0.23 (no default features; `std`, `tls12`) with

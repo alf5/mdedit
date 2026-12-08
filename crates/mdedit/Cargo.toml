@@ -55,6 +55,8 @@ pdf-writer = "0.15"
 der = { version = "0.7", features = ["pem"] }
 x509-cert = { version = "0.2", features = ["pem"] }
 jiff = "0.2"
+# Builds the workbooks and Word documents the viewer tests open.
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # Installers, built with cargo-packager (https://github.com/crabnebula-dev/cargo-packager)
 # from the release binary:

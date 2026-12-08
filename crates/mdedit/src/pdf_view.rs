@@ -66,6 +66,8 @@ pub enum PdfEvent {
     Sign { save_as: bool },
     /// The Digital IDs in the settings were asked for.
     ManageIds,
+    /// The read-only view's button was pressed (see `PdfView::read_only`).
+    Convert,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -271,6 +273,11 @@ pub struct PdfView {
     ann: annotate::Annotations,
     signed: signed::Signed,
     digital: digital::Digital,
+    /// A view of something that isn't the PDF (a Word document typeset):
+    /// nothing to add to it, and maybe a button to make it something
+    /// editable.
+    read_only: bool,
+    convert: Option<&'static str>,
     _subs: Vec<Subscription>,
 }
 
@@ -348,10 +355,20 @@ impl PdfView {
             ann: annotate::Annotations::new(),
             signed: signed::Signed::new(),
             digital: digital::Digital::default(),
+            read_only: false,
+            convert: None,
             _subs: subs,
         };
         view.open("", cx);
         view
+    }
+
+    /// Show the document without the tools to add to it, and with a
+    /// button labelled `convert` that sends `PdfEvent::Convert`.
+    pub fn read_only(mut self, convert: Option<&'static str>) -> Self {
+        self.read_only = true;
+        self.convert = convert;
+        self
     }
 
     /// Open the bytes in the background, with `password`.
@@ -1199,8 +1216,18 @@ impl PdfView {
             self.page_input
                 .update(cx, |i, cx| i.set_value(shown, window, cx));
         }
-        let tools = self.render_tools(cx);
-        let hint = self.render_mode_hint(cx);
+        let (tools, hint) = if self.read_only {
+            (Vec::new(), None)
+        } else {
+            (self.render_tools(cx), self.render_mode_hint(cx))
+        };
+        let convert = self.convert.map(|label| {
+            Button::new("pdf-convert")
+                .xsmall()
+                .outline()
+                .label(label)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(PdfEvent::Convert)))
+        });
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
         div()
@@ -1255,6 +1282,7 @@ impl PdfView {
             .child(div().flex_1())
             .children(hint)
             .children(tools)
+            .children(convert)
             .child(div().w(px(8.)))
             .child(
                 Button::new("pdf-find")
@@ -1587,13 +1615,16 @@ impl Render for PdfView {
         let sign_dialog = self.render_sign_dialog(cx);
         let this = cx.entity();
         let measure = canvas(
-            move |bounds, _, cx| {
-                this.update(cx, |v, cx| {
-                    if v.viewport != bounds.size {
-                        v.viewport = bounds.size;
-                        cx.notify();
-                    }
+            move |bounds, window, cx| {
+                let changed = this.update(cx, |v, _| {
+                    std::mem::replace(&mut v.viewport, bounds.size) != bounds.size
                 });
+                if changed {
+                    // Lay out again for the new size once this frame is
+                    // done: a notification while drawing is lost.
+                    let this = this.clone();
+                    window.on_next_frame(move |_, cx| this.update(cx, |_, cx| cx.notify()));
+                }
             },
             |_, _, _, _| {},
         )

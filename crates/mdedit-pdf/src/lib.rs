@@ -30,6 +30,8 @@ use typst::utils::LazyHash;
 use typst::{Library, LibraryExt, World};
 use typst_layout::PagedDocument;
 
+pub mod docx;
+
 /// How the PDF should look, and what it can draw with.
 pub struct Options {
     pub style: Style,
@@ -51,7 +53,21 @@ pub fn markdown_to_pdf(md: &str, title: &str, opts: &Options) -> Result<Vec<u8>,
     let mut files = HashMap::new();
     let body = to_typst(md, opts, &mut files);
     let source = preamble(title, opts) + &body;
-    let world = DocWorld::new(source, files, &opts.fonts);
+    let fonts = opts
+        .fonts
+        .iter()
+        .flat_map(|f| Font::iter(Bytes::new(*f)))
+        .collect();
+    compile(source, files, fonts)
+}
+
+/// Compile Typst `source`, which may use `files`, to a PDF.
+fn compile(
+    source: String,
+    files: HashMap<String, Vec<u8>>,
+    fonts: Vec<Font>,
+) -> Result<Vec<u8>, String> {
+    let world = DocWorld::new(source, files, fonts);
     let doc: PagedDocument = typst::compile(&world).output.map_err(|errs| {
         errs.iter()
             .map(|e| e.message.to_string())
@@ -67,7 +83,7 @@ pub fn markdown_to_pdf(md: &str, title: &str, opts: &Options) -> Result<Vec<u8>,
 }
 
 /// A Typst string literal: text that can't be read as markup.
-fn lit(s: &str) -> String {
+pub(crate) fn lit(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 6);
     out.push_str("#\"");
     for c in s.chars() {
@@ -84,7 +100,7 @@ fn lit(s: &str) -> String {
 }
 
 /// A Typst string expression (no leading `#`).
-fn string(s: &str) -> String {
+pub(crate) fn string(s: &str) -> String {
     lit(s)
         .trim_start_matches('#')
         .trim_end_matches(';')
@@ -550,11 +566,7 @@ fn file_id(path: &str) -> FileId {
 }
 
 impl DocWorld {
-    fn new(source: String, files: HashMap<String, Vec<u8>>, font_files: &[&'static [u8]]) -> Self {
-        let fonts: Vec<Font> = font_files
-            .iter()
-            .flat_map(|f| Font::iter(Bytes::new(*f)))
-            .collect();
+    fn new(source: String, files: HashMap<String, Vec<u8>>, fonts: Vec<Font>) -> Self {
         DocWorld {
             library: LazyHash::new(Library::default()),
             book: LazyHash::new(FontBook::from_fonts(&fonts)),

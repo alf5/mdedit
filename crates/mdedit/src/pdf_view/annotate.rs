@@ -437,7 +437,7 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.viewing_signed().is_some() {
+        if self.viewing_signed().is_some() || self.read_only {
             return false;
         }
         let Some(layout) = self.layout() else {

@@ -12,6 +12,7 @@ nothing is converted back and forth behind your back.
 
 It also opens PDFs: to read, fill in with text, ticks and a drawn
 signature, and sign with a Digital ID, checking the signatures others made.
+And it shows Word documents and spreadsheets, read-only.
 
 ## Writing
 
@@ -197,10 +198,12 @@ signature, and sign with a Digital ID, checking the signatures others made.
   - **Other text** gets a code editor with syntax highlighting.
   - **Images** are shown.
   - **PDFs** get a viewer you can fill in and sign (see below).
+  - **Word documents** are typeset into that viewer, and **spreadsheets**
+    are shown as a grid, both read-only (see below).
   - **Binaries** get a hex editor, in overwrite mode by default. `Insert`
     switches it to insert mode.
-  - **Size limits:** text and binaries stop at 1 MB, images at 16 MB, and
-    PDFs at 512 MB.
+  - **Size limits:** text and binaries stop at 1 MB, images at 16 MB, Word
+    documents and spreadsheets at 64 MB, and PDFs at 512 MB.
 - **Changes on disk.** When something else writes to an open file (a
   `git pull`, another editor), a banner offers three choices:
   - **Reload** takes the file's version.
@@ -292,6 +295,47 @@ signature, and sign with a Digital ID, checking the signatures others made.
     issued.
   - Hardware tokens and smart cards aren't supported.
 
+## Word documents and spreadsheets
+
+Both open read-only, to read and copy from. mdedit never writes them, and
+when the file changes on disk the tab simply shows the new version.
+
+- **Word documents** (`.docx`, `.docm`, `.dotx`, `.dotm`) are typeset with
+  Typst and shown in the PDF viewer, page by page as Word would print them.
+  - **What comes through:** styles, numbered and bulleted lists, tables
+    (merged cells, borders, shading, repeated header rows), headers and
+    footers with page numbers, footnotes and endnotes, pictures, text boxes,
+    links, equations, and tracked changes (shown as accepted).
+  - **Fonts** come from your system. Where one is missing, a stand-in with
+    the same widths is used if it is installed, so lines and pages break
+    where they do in Word: Carlito for Calibri, Caladea for Cambria, and
+    Liberation for Arial, Times New Roman and Courier New.
+  - **Not shown:** charts and SmartArt (a box marks where they are),
+    comments, shapes placed freely on the page, and the old binary `.doc`
+    format.
+  - **Edit as Markdown** opens a copy as a new Markdown document, as
+    **Import Word** does.
+- **Spreadsheets** (`.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlsb`, `.xls`,
+  `.ods`) are shown as a grid, with a tab for each sheet at the bottom.
+  Hidden sheets are left out.
+  - **An `.xlsx` looks as it does in Excel:** number formats (dates,
+    currencies, percentages, fractions, colours), fonts, fills, borders,
+    alignment, wrapped text, merged cells, column widths and row heights,
+    hidden rows and columns, frozen panes and grid lines. The other formats
+    show their values through their number formats.
+  - Text runs on into the empty cells beside it, and a number too wide for
+    its column shows as `####`, as in Excel.
+  - **Formulas** show the value saved in the file: nothing is recalculated.
+  - **Selecting:** click, drag, or use the arrow keys, with `Shift` to
+    extend. A row or column header selects the whole row or column. The bar
+    above the grid shows the selected cell's whole value.
+  - **Copying:** `Ctrl/Cmd+C` copies the selection as tab-separated text,
+    which pastes back into cells in any spreadsheet.
+  - **Finding and zooming:** `Ctrl/Cmd+F` finds text in the sheet.
+    `Ctrl/Cmd+=`, `-` and `0` zoom, and so does `Ctrl/Cmd` with the wheel.
+  - **Not shown:** charts, pictures, conditional formatting, comments and
+    data validation. A password-protected workbook says so.
+
 ## Export
 
 - **HTML** (`Ctrl/Cmd+Shift+E`): a single self-contained file.
@@ -366,6 +410,10 @@ same on every system.
 | `Ctrl/Cmd+=` / `-` / `0` | PDF: zoom in / out / fit width |
 | `Space` / `Shift+Space` | PDF: next / previous screen |
 | `Esc` | PDF: put the tool down, or close Find |
+| Arrows, `Enter`, `Tab` | Spreadsheet: move the selection (`Shift` extends) |
+| `Home` / `End` | Spreadsheet: start / last filled cell of the row |
+| `Ctrl+Home` / `Ctrl+End` (`Cmd+Up` / `Down`) | Spreadsheet: first / last filled cell |
+| `Ctrl/Cmd+=` / `-` / `0` | Spreadsheet: zoom in / out / 100% |
 
 ## Install
 
@@ -395,16 +443,18 @@ Building and testing:
 ```sh
 cargo run -p mdedit                         # the app
 cargo test --workspace                      # all tests; the UI tests need no display
-cargo run -p mdedit --no-default-features   # without PDF/Print (builds much faster)
+cargo run -p mdedit --no-default-features   # without PDF export, Print and Word documents (builds much faster)
 ```
 
 The repository has three crates:
 
 - `crates/mdedit-core`: the document model and everything that isn't UI,
   such as Markdown structure, editing commands, tables, themes, merge, import
-  and export, and PDF reading, annotations and signatures (`src/pdf/`). It
+  and export, spreadsheets (`sheet.rs`, `numfmt.rs`), and PDF reading,
+  annotations and signatures (`src/pdf/`). It
   makes no network calls of its own. It is unit-tested.
-- `crates/mdedit-pdf`: Markdown to Typst to PDF.
+- `crates/mdedit-pdf`: Markdown, and Word documents (`docx.rs`), to Typst
+  to PDF.
 - `crates/mdedit`: the GPUI app, including the only network code: asking
   a timestamp service (`timestamp.rs`), issuers about revocation
   (`net.rs`), and fetching the EU trusted lists (`eu_lists.rs`), each only

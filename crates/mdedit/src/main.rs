@@ -18,12 +18,14 @@ mod palette;
 mod pdf_view;
 mod scan;
 mod settings;
+mod sheet_view;
 mod single;
 mod state;
 mod theme;
 mod timestamp;
 mod trusted;
 mod viewer;
+mod word_view;
 mod workspace;
 
 use std::path::PathBuf;

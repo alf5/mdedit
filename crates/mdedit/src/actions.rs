@@ -43,6 +43,9 @@ gpui_kit::actions!(
         PdfZoomIn,
         PdfZoomOut,
         PdfFitWidth,
+        SheetZoomIn,
+        SheetZoomOut,
+        SheetZoomReset,
         ViewerClose,
         ViewerPrev,
         ViewerNext,
@@ -341,6 +344,49 @@ pub fn bind_keys(cx: &mut App) {
         bind(cx, "ctrl-home", DocStart, pdf);
         bind(cx, "ctrl-end", DocEnd, pdf);
         bind(cx, "ctrl-y", Redo, pdf);
+    }
+
+    // The spreadsheet viewer moves a cell at a time, like a spreadsheet.
+    let sheet = Some("SheetView");
+    for (keys, action) in [
+        ("up", Box::new(MoveUp) as Box<dyn Action>),
+        ("down", Box::new(MoveDown)),
+        ("left", Box::new(MoveLeft)),
+        ("right", Box::new(MoveRight)),
+        ("enter", Box::new(MoveDown)),
+        ("shift-enter", Box::new(MoveUp)),
+        ("tab", Box::new(MoveRight)),
+        ("shift-tab", Box::new(MoveLeft)),
+        ("shift-up", Box::new(SelectUp)),
+        ("shift-down", Box::new(SelectDown)),
+        ("shift-left", Box::new(SelectLeft)),
+        ("shift-right", Box::new(SelectRight)),
+        ("pageup", Box::new(PageUp)),
+        ("pagedown", Box::new(PageDown)),
+        ("shift-pageup", Box::new(SelectPageUp)),
+        ("shift-pagedown", Box::new(SelectPageDown)),
+        ("home", Box::new(LineStart)),
+        ("end", Box::new(LineEnd)),
+        ("secondary-c", Box::new(Copy)),
+        ("secondary-a", Box::new(SelectAll)),
+        ("secondary-f", Box::new(Find)),
+        ("f3", Box::new(FindNext)),
+        ("shift-f3", Box::new(FindPrevious)),
+        ("escape", Box::new(Cancel)),
+        ("secondary-=", Box::new(SheetZoomIn)),
+        ("secondary-+", Box::new(SheetZoomIn)),
+        ("secondary-shift-=", Box::new(SheetZoomIn)),
+        ("secondary--", Box::new(SheetZoomOut)),
+        ("secondary-0", Box::new(SheetZoomReset)),
+    ] {
+        bind_boxed(cx, keys, action, sheet);
+    }
+    if cfg!(target_os = "macos") {
+        bind(cx, "cmd-up", DocStart, sheet);
+        bind(cx, "cmd-down", DocEnd, sheet);
+    } else {
+        bind(cx, "ctrl-home", DocStart, sheet);
+        bind(cx, "ctrl-end", DocEnd, sheet);
     }
 
     let hex = Some("HexView");

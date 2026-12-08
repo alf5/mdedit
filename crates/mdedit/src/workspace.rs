@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
@@ -190,7 +191,7 @@ impl Workspace {
         let changes = cx.spawn_in(window, async move |this, cx| {
             while let Ok(path) = changed_rx.recv().await {
                 if this
-                    .update_in(cx, |this, _, cx| this.disk_changed(&path, cx))
+                    .update_in(cx, |this, window, cx| this.disk_changed(&path, window, cx))
                     .is_err()
                 {
                     break;
@@ -366,6 +367,9 @@ impl Workspace {
                             this.sidebar_open = true;
                             AppState::update_prefs(cx, |p| p.sidebar_open = true);
                         }
+                    }
+                    DocEvent::EditAsMarkdown(bytes) => {
+                        this.edit_as_markdown(bytes.clone(), window, cx)
                     }
                     DocEvent::Changed => {}
                 }
@@ -590,6 +594,32 @@ impl Workspace {
 
     fn import_word(&mut self, _: &ImportWord, window: &mut Window, cx: &mut Context<Self>) {
         self.import(mdedit_core::docx::docx_to_markdown, window, cx);
+    }
+
+    /// A Word tab's Edit as Markdown: the import, without asking which file.
+    fn edit_as_markdown(
+        &mut self,
+        bytes: Arc<Vec<u8>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let job = cx.background_spawn(async move { mdedit_core::docx::docx_to_markdown(&bytes) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(md) => {
+                    let n = this.next_untitled(cx);
+                    let doc = cx.new(|cx| DocView::untitled_with(n, md, cx));
+                    this.add_doc(doc, window, cx);
+                }
+                Err(e) => window.push_notification(
+                    Notification::error(format!("Couldn't make markdown of this document: {e}")),
+                    cx,
+                ),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The active markdown document's title (its file name) and text.
@@ -1076,9 +1106,11 @@ impl Workspace {
         use project::Content;
         match &file.content {
             Content::Markdown(t) | Content::Text(t) => self.watch.record(&file.path, t),
-            Content::Image { bytes, .. } | Content::Binary(bytes) | Content::Pdf(bytes) => {
-                self.watch.record_bytes(&file.path, bytes)
-            }
+            Content::Image { bytes, .. }
+            | Content::Binary(bytes)
+            | Content::Pdf(bytes)
+            | Content::Word(bytes)
+            | Content::Sheet(bytes) => self.watch.record_bytes(&file.path, bytes),
             Content::Oversized => {}
         }
     }
@@ -1092,8 +1124,17 @@ impl Workspace {
         self.watch.set_paths(&paths);
     }
 
-    fn disk_changed(&mut self, path: &Path, cx: &mut Context<Self>) {
+    fn disk_changed(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(doc) = self.find_path(path, cx) {
+            // A Word document or spreadsheet is only shown: show the new one.
+            if doc.read(cx).is_view_only()
+                && let Ok(file) = project::read_any(path)
+            {
+                self.stamp(&file);
+                if doc.update(cx, |d, cx| d.reload_view(file, window, cx)) {
+                    return;
+                }
+            }
             // A PDF tab without additions of its own has nothing to lose:
             // show the new file rather than asking (a LaTeX build rewriting
             // its output, say). With additions, it asks like any other.
@@ -3410,5 +3451,124 @@ mod tests {
         .unwrap();
         assert_eq!(asked(cx), None);
         assert!(ws.read_with(cx, |ws, _| ws.quit_discarded.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn word_documents_and_spreadsheets_open_read_only(cx: &mut TestAppContext) {
+        use crate::doc::Body;
+        let (h, ws) = setup(cx);
+        let dir = scratch("office");
+        let sheet = dir.join("fruit.xlsx");
+        let word = dir.join("letter.docx");
+        std::fs::write(&sheet, crate::sheet_view::tests::sample_xlsx()).unwrap();
+        let body = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Dear reader</w:t></w:r></w:p></w:body></w:document>"#;
+        let docx = crate::sheet_view::tests::package(&[("word/document.xml", body)]);
+        std::fs::write(&word, &docx).unwrap();
+        cx.update_window(h, |_, window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_paths(vec![sheet.clone(), word.clone()], window, cx)
+            })
+        })
+        .unwrap();
+        for _ in 0..3 {
+            cx.update_window(h, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        assert_eq!(tabs(cx, &ws), vec![vec!["fruit.xlsx", "letter.docx"]]);
+        let docs: Vec<Entity<crate::doc::DocView>> =
+            ws.read_with(cx, |ws, _| ws.docs().cloned().collect());
+        for doc in &docs {
+            doc.read_with(cx, |d, cx| {
+                assert!(d.is_view_only());
+                assert!(!d.can_save() && !d.can_save_as());
+                assert_eq!(d.disk_bytes(cx), None);
+                assert!(d.status(cx).iter().any(|f| f == "Read-only"));
+            });
+        }
+        // Saving the Word tab (the active one) changes nothing.
+        act(cx, h, Save);
+        assert_eq!(std::fs::read(&word).unwrap(), docx);
+        assert!(!docs[1].read_with(cx, |d, _| d.is_dirty()));
+
+        let view = docs[1].read_with(cx, |d, _| match &d.body {
+            Body::Word { view, .. } => view.clone(),
+            _ => panic!("a Word tab"),
+        });
+        #[cfg(feature = "pdf")]
+        {
+            // Typeset: one page, in the viewer.
+            let pdf = view
+                .read_with(cx, |v, _| v.pdf().cloned())
+                .expect("typeset");
+            assert_eq!(pdf.read_with(cx, |p, _| p.page_count()), Some(1));
+            assert!(docs[1].read_with(cx, |d, cx| d.status(cx).iter().any(|f| f == "1 page")));
+            // Edit as Markdown opens a copy as a new document.
+            pdf.update(cx, |_, cx| cx.emit(crate::pdf_view::PdfEvent::Convert));
+            cx.run_until_parked();
+            assert_eq!(
+                tabs(cx, &ws),
+                vec![vec!["fruit.xlsx", "letter.docx", "Untitled"]]
+            );
+            let copy = ws.read_with(cx, |ws, _| ws.active_doc().cloned().unwrap());
+            let text = copy.read_with(cx, |d, cx| d.current_text(cx).unwrap());
+            assert!(text.contains("Dear reader"), "{text}");
+            assert!(copy.read_with(cx, |d, _| d.is_dirty()));
+        }
+        let _ = view;
+
+        // A spreadsheet changed on disk is shown again, on the same sheet.
+        let grid = docs[0].read_with(cx, |d, _| match &d.body {
+            Body::Sheet { view, .. } => view.clone(),
+            _ => panic!("a spreadsheet tab"),
+        });
+        grid.update(cx, |v, cx| v.show_sheet(1, cx));
+        std::fs::write(&sheet, crate::sheet_view::tests::sample_xlsx()).unwrap();
+        cx.update_window(h, |_, window, cx| {
+            ws.update(cx, |ws, cx| ws.disk_changed(&sheet, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            !docs[0].read_with(cx, |d, _| d.stale),
+            "no question to answer"
+        );
+        assert_eq!(grid.read_with(cx, |v, _| v.facts()), ["Sheet 2 of 2", "A1"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_spreadsheet_opened_behind_another_tab_is_drawn_when_shown(cx: &mut TestAppContext) {
+        use crate::doc::Body;
+        let (h, ws) = setup(cx);
+        let dir = scratch("behind");
+        let (a, b) = (dir.join("a.xlsx"), dir.join("b.xlsx"));
+        std::fs::write(&a, crate::sheet_view::tests::sample_xlsx()).unwrap();
+        std::fs::write(&b, crate::sheet_view::tests::sample_xlsx()).unwrap();
+        let frames = |cx: &mut TestAppContext| {
+            for _ in 0..3 {
+                cx.update_window(h, |_, window, cx| window.render_frame(cx))
+                    .unwrap();
+                cx.run_until_parked();
+            }
+        };
+        cx.update_window(h, |_, window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_paths(vec![a.clone(), b.clone()], window, cx)
+            })
+        })
+        .unwrap();
+        frames(cx);
+        let first = ws.read_with(cx, |ws, _| ws.docs().next().cloned().unwrap());
+        cx.update_window(h, |_, window, cx| {
+            ws.update(cx, |ws, cx| ws.activate_doc(&first, window, cx))
+        })
+        .unwrap();
+        frames(cx);
+        let view = first.read_with(cx, |d, _| match &d.body {
+            Body::Sheet { view, .. } => view.clone(),
+            _ => panic!("a spreadsheet tab"),
+        });
+        let (rows, cols) = view.read_with(cx, |v, _| v.in_view());
+        assert!(rows.len() > 10 && cols.len() > 5, "{rows:?} {cols:?}");
     }
 }

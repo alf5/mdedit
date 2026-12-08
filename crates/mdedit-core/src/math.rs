@@ -15,6 +15,10 @@ use math_core::{LatexToMathML, MathCoreConfig, MathDisplay};
 
 use crate::mermaid::{escape_attr, escape_text};
 
+/// STIX Two Math, the font `draw` typesets with, for others that set
+/// maths (Word documents' equations, through Typst).
+pub use latex_rust::STIX_TWO_MATH_OTF as MATH_FONT;
+
 /// Class on every exported formula; Import HTML's hook.
 pub const CLASS: &str = "math";
 /// Attribute holding the verbatim source, without its `$` delimiters.

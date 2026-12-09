@@ -7956,7 +7956,7 @@ checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
 
 [[package]]
 name = "mdedit"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "arboard",
  "async-channel",
@@ -7986,7 +7986,7 @@ dependencies = [
 
 [[package]]
 name = "mdedit-core"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "base64 0.22.1",
  "bergshamra-dsig",
@@ -8031,7 +8031,7 @@ dependencies = [
 
 [[package]]
 name = "mdedit-pdf"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "mdedit-core",
  "pulldown-cmark",

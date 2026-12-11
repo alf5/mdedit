@@ -93,9 +93,31 @@ pub(crate) const CARD_PAD_X: f32 = 14.;
 pub(crate) const CARD_PAD_Y: f32 = 8.;
 /// A code block's text sits further in, as ZenNotes has it.
 pub(crate) const CODE_PAD_X: f32 = 16.;
-/// From a code block's right edge to its language label's: the copy
-/// button, the label's chevron, and the gaps round them.
-pub(crate) const CODE_HEADER_RIGHT: f32 = 50.;
+/// From a code block's right edge to its language label's: the copy and
+/// wrap buttons, the label's chevron, and the gaps round them.
+pub(crate) const CODE_HEADER_RIGHT: f32 = 74.;
+
+/// A row that scrolls sideways inside the column, as part of a block that
+/// scrolls together: a table too wide for the column, or a line of a code
+/// block whose wrapping is off. Every distance is from the column's left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Sideways {
+    /// The block: the source offset of its first line (a code block's
+    /// fence, a table's header row).
+    pub key: usize,
+    /// What shows, left to right; the rest is clipped. A table at either
+    /// end lets its controls show in the margin (`start`, `end`), and keeps
+    /// to the column otherwise.
+    pub left: Pixels,
+    pub right: Pixels,
+    pub start: Pixels,
+    pub end: Pixels,
+    /// How far right the row's content reaches.
+    pub reach: Pixels,
+}
+
+/// Room under a table that scrolls sideways, for its scrollbar.
+pub(crate) const HBAR_ROOM: f32 = 8.;
 
 /// One line, shaped for the current width and mode.
 pub(crate) struct LineLayout {
@@ -126,6 +148,8 @@ pub(crate) struct LineLayout {
     /// Its inline formulas: where each is in the display text, and its
     /// picture.
     pub maths: Vec<InlineMath>,
+    /// Whether it scrolls sideways, with the rest of its block.
+    pub sideways: Option<Sideways>,
 }
 
 /// An inline formula in a row: where it is in the display text, its
@@ -277,10 +301,36 @@ struct Slot {
 pub(crate) type Placed = (usize, Point<Pixels>, Rc<LineLayout>);
 
 /// Where things were drawn last frame, for the mouse and input methods.
+/// A row that scrolls sideways is placed where its scrolled text starts.
 #[derive(Clone, Default)]
 pub(crate) struct Geometry {
     pub bounds: Bounds<Pixels>,
     pub lines: Vec<Placed>,
+    /// The reading column's left edge.
+    pub content_x: Pixels,
+}
+
+/// A sideways scrollbar as drawn: the block's key, the track and the
+/// thumb, how far the block is scrolled, and how far the content moves for
+/// each pixel the thumb does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HBar {
+    pub key: usize,
+    pub track: Bounds<Pixels>,
+    pub thumb: Bounds<Pixels>,
+    pub offset: Pixels,
+    pub ratio: f32,
+}
+
+/// A press on a sideways scrollbar, until the button comes up: the block,
+/// where the pointer started, the offset then, and how far the content
+/// moves for each pixel the thumb does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BarDrag {
+    pub key: usize,
+    pub from: Pixels,
+    pub offset: Pixels,
+    pub ratio: f32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -399,6 +449,17 @@ pub struct MarkdownEditor {
     menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
     /// The code block (its header row) just copied, its button lit a moment.
     copied: Option<usize>,
+    /// Fenced code blocks: each one's lines (fence to closing fence, end
+    /// excluded) and its fence's first byte, in order; and the ones whose
+    /// lines don't wrap, by that byte (carried through edits, like folds).
+    code_blocks: Vec<(Range<usize>, usize)>,
+    unwrapped: BTreeSet<usize>,
+    /// How far each block that scrolls sideways is scrolled, and how far
+    /// right its rows laid out so far reach, by its key (`Sideways::key`).
+    hscroll: HashMap<usize, Pixels>,
+    reach: HashMap<usize, Pixels>,
+    /// A sideways scrollbar being dragged.
+    bar_drag: Option<BarDrag>,
 }
 
 impl EventEmitter<EditorEvent> for MarkdownEditor {}
@@ -424,6 +485,17 @@ fn max(a: Pixels, b: Pixels) -> Pixels {
 
 fn min(a: Pixels, b: Pixels) -> Pixels {
     if a < b { a } else { b }
+}
+
+/// The part of `r` inside `clip` (all of it, with no clip), if any.
+pub(crate) fn clip_rect(r: Bounds<Pixels>, clip: Option<Bounds<Pixels>>) -> Option<Bounds<Pixels>> {
+    match clip {
+        None => Some(r),
+        Some(c) => {
+            let r = r.intersect(&c);
+            (!r.is_empty()).then_some(r)
+        }
+    }
 }
 
 impl MarkdownEditor {
@@ -491,6 +563,11 @@ impl MarkdownEditor {
             table_resize: None,
             menu: None,
             copied: None,
+            code_blocks: Vec::new(),
+            unwrapped: BTreeSet::new(),
+            hscroll: HashMap::new(),
+            reach: HashMap::new(),
+            bar_drag: None,
         };
         this.refresh_folds();
         this.rebuild_slots();
@@ -573,6 +650,7 @@ impl MarkdownEditor {
         for slot in &mut self.slots {
             slot.layout = None;
         }
+        self.reach.clear();
         self.wiki_found.clear();
     }
 
@@ -582,6 +660,7 @@ impl MarkdownEditor {
 
     fn rebuild_slots(&mut self) {
         let old = std::mem::take(&mut self.slots);
+        self.reach.clear();
         let caret_line = self.syntax.line_at(self.sel.head.min(self.text.len()));
         self.rows = display::hide(
             display::rows(&self.text, &self.syntax, self.rich(), Some(caret_line)),
@@ -635,6 +714,80 @@ impl MarkdownEditor {
             .collect();
         self.folded = keep;
         self.rehide();
+        self.refresh_code_blocks();
+    }
+
+    /// After a parse: where the fenced code blocks are, and which of the
+    /// ones whose lines didn't wrap still stand. A block that stopped
+    /// being one forgets its setting and how far it was scrolled.
+    fn refresh_code_blocks(&mut self) {
+        let lines = &self.syntax.lines;
+        let mut blocks = Vec::new();
+        let mut i = 0;
+        while i < lines.len() {
+            if lines[i].kind != LineKind::FenceOpen {
+                i += 1;
+                continue;
+            }
+            let mut end = i + 1;
+            while end < lines.len() && lines[end].kind == LineKind::Code {
+                end += 1;
+            }
+            if end < lines.len() && lines[end].kind == LineKind::FenceClose {
+                end += 1;
+            }
+            blocks.push((i..end, lines[i].range.start));
+            i = end;
+        }
+        self.code_blocks = blocks;
+        let fences: BTreeSet<usize> = self.code_blocks.iter().map(|(_, at)| *at).collect();
+        self.unwrapped.retain(|at| fences.contains(at));
+        let tables: BTreeSet<usize> = self
+            .syntax
+            .widgets
+            .iter()
+            .filter(|w| w.kind == WidgetKind::Table)
+            .filter_map(|w| lines.get(w.lines.start).map(|l| l.range.start))
+            .collect();
+        self.hscroll
+            .retain(|at, _| fences.contains(at) || tables.contains(at));
+    }
+
+    /// The fence of the code block source line `line` is in, by its first
+    /// byte.
+    fn code_block_of(&self, line: usize) -> Option<usize> {
+        let i = self
+            .code_blocks
+            .partition_point(|(lines, _)| lines.start <= line)
+            .checked_sub(1)?;
+        let (lines, at) = &self.code_blocks[i];
+        lines.contains(&line).then_some(*at)
+    }
+
+    /// Whether the code block whose fence is source line `line` wraps its
+    /// lines (they all do, until turned off).
+    pub(crate) fn code_wraps(&self, line: usize) -> bool {
+        self.syntax
+            .lines
+            .get(line)
+            .is_none_or(|l| !self.unwrapped.contains(&l.range.start))
+    }
+
+    /// Turn wrapping on or off for the code block whose header is row
+    /// `ix`. Its lines scroll sideways while it's off.
+    pub(crate) fn toggle_code_wrap(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(line) = self.rows.get(ix).map(|r| r.lines.start) else {
+            return;
+        };
+        let Some(at) = self.syntax.lines.get(line).map(|l| l.range.start) else {
+            return;
+        };
+        if !self.unwrapped.remove(&at) {
+            self.unwrapped.insert(at);
+        }
+        self.hscroll.remove(&at);
+        self.invalidate();
+        cx.notify();
     }
 
     fn rehide(&mut self) {
@@ -656,6 +809,31 @@ impl MarkdownEditor {
                 .map(|&p| buffer::map_pos(p, edits, false))
                 .collect();
         }
+        // Code blocks that don't wrap, and how far blocks are scrolled
+        // sideways, go by the same kind of position.
+        if !self.unwrapped.is_empty() {
+            self.unwrapped = self
+                .unwrapped
+                .iter()
+                .map(|&p| buffer::map_pos(p, edits, false))
+                .collect();
+        }
+        if !self.hscroll.is_empty() {
+            self.hscroll = self
+                .hscroll
+                .iter()
+                .map(|(&p, &x)| (buffer::map_pos(p, edits, false), x))
+                .collect();
+        }
+    }
+
+    /// Whether anything is kept by source position, so an undo or redo has
+    /// to work out what it changed to carry it along.
+    fn keeps_positions(&self) -> bool {
+        !self.folded.is_empty()
+            || !self.issues.is_empty()
+            || !self.unwrapped.is_empty()
+            || !self.hscroll.is_empty()
     }
 
     fn is_folded(&self, line: usize) -> bool {
@@ -1301,7 +1479,22 @@ impl MarkdownEditor {
             && let Some(g) = self.layout_grid(w, content_w, Some(self.sel.head), window)
         {
             let range = self.row_range(ix);
-            let height = g.row_y.last().copied().unwrap_or_default() + px(grid::BOTTOM);
+            // Too wide for the column, it scrolls sideways, with room under
+            // it for the scrollbar.
+            let wide = g.width() > content_w + px(0.5);
+            let sideways = wide.then(|| Sideways {
+                key: self.syntax.lines[self.syntax.widgets[w].lines.start]
+                    .range
+                    .start,
+                left: px(0.),
+                right: content_w,
+                start: -px(table::MARGIN.1),
+                end: content_w + px(table::RAIL + 1.),
+                reach: g.width(),
+            });
+            let room = if wide { px(HBAR_ROOM) } else { px(0.) };
+            let height = g.row_y.last().copied().unwrap_or_default() + px(grid::BOTTOM) + room;
+            self.note_reach(sideways);
             let layout = Rc::new(LineLayout {
                 display: DisplayLine {
                     segs: vec![display::Seg {
@@ -1328,6 +1521,7 @@ impl MarkdownEditor {
                 card_x: px(0.),
                 list: 0,
                 maths: Vec::new(),
+                sideways,
             });
             if let Some(slot) = self.slots.get_mut(ix) {
                 slot.height = height;
@@ -1367,6 +1561,7 @@ impl MarkdownEditor {
                 card_x: px(0.),
                 list: 0,
                 maths: Vec::new(),
+                sideways: None,
             });
             if let Some(slot) = self.slots.get_mut(ix) {
                 slot.layout = Some(layout.clone());
@@ -1483,12 +1678,33 @@ impl MarkdownEditor {
                 .collect();
             runs = highlight::apply(runs, &local, display.text.len());
         }
+        // A line of a code block whose wrapping is off runs on, and scrolls
+        // sideways inside its card with the block's other lines.
+        let unwrapped = (line.kind == LineKind::Code && card.is_some_and(|k| k.card == Card::Code))
+            .then(|| self.code_block_of(row.lines.start))
+            .flatten()
+            .filter(|at| self.unwrapped.contains(at));
         let shaped = window
             .text_system()
-            .shape_text(display.text.clone().into(), size, &runs, Some(wrap), None)
+            .shape_text(
+                display.text.clone().into(),
+                size,
+                &runs,
+                unwrapped.is_none().then_some(wrap),
+                None,
+            )
             .ok()
             .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
             .unwrap_or_default();
+        let sideways = unwrapped.map(|key| Sideways {
+            key,
+            left: card_x + px(1.),
+            right: content_w - px(1.),
+            start: card_x + px(1.),
+            end: content_w - px(1.),
+            reach: indent + shaped.width() + px(CODE_PAD_X),
+        });
+        self.note_reach(sideways);
         if header {
             let label = shaped.width();
             indent = max(content_w - px(CODE_HEADER_RIGHT) - label, card_x + card_in);
@@ -1571,6 +1787,7 @@ impl MarkdownEditor {
             card_x,
             list: list_depth,
             maths,
+            sideways,
         });
         if let Some(slot) = self.slots.get_mut(ix) {
             if row.widget.is_none() {
@@ -1579,6 +1796,134 @@ impl MarkdownEditor {
             slot.layout = Some(layout.clone());
         }
         layout
+    }
+
+    // ---------- scrolling sideways ----------
+
+    /// A row that scrolls sideways was laid out: its block reaches at
+    /// least as far as it does.
+    fn note_reach(&mut self, s: Option<Sideways>) {
+        if let Some(s) = s {
+            let r = self.reach.entry(s.key).or_insert(s.reach);
+            *r = max(*r, s.reach);
+        }
+    }
+
+    /// How far the block row `s` belongs to can scroll.
+    pub(crate) fn hlimit(&self, s: &Sideways) -> Pixels {
+        let reach = self
+            .reach
+            .get(&s.key)
+            .copied()
+            .map_or(s.reach, |r| max(r, s.reach));
+        max(reach - s.right, px(0.))
+    }
+
+    /// How far the block row `s` belongs to is scrolled.
+    pub(crate) fn hoffset(&self, s: &Sideways) -> Pixels {
+        min(
+            self.hscroll.get(&s.key).copied().unwrap_or_default(),
+            self.hlimit(s),
+        )
+    }
+
+    /// The part of the window a row that scrolls sideways shows in (the
+    /// rest of it is clipped), from the last layout's column.
+    pub(crate) fn clip_of(&self, l: &LineLayout) -> Option<Bounds<Pixels>> {
+        let s = l.sideways?;
+        let (off, limit) = (self.hoffset(&s), self.hlimit(&s));
+        let left = if off <= px(0.5) { s.start } else { s.left };
+        let right = if off >= limit - px(0.5) {
+            s.end
+        } else {
+            s.right
+        };
+        let (x, b) = (self.geometry.content_x, self.geometry.bounds);
+        Some(Bounds::from_corners(
+            point(x + left, b.top()),
+            point(x + right, b.bottom()),
+        ))
+    }
+
+    /// Scroll the block under `p` sideways by `dx`. Whether there was one
+    /// to scroll.
+    pub(crate) fn scroll_sideways(
+        &mut self,
+        p: Point<Pixels>,
+        dx: Pixels,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(s) = self
+            .geometry
+            .lines
+            .iter()
+            .filter(|(_, o, l)| p.y >= o.y && p.y < o.y + l.height.get())
+            .find_map(|(_, _, l)| {
+                let clip = self.clip_of(l)?;
+                (p.x >= clip.left() && p.x < clip.right()).then_some(l.sideways?)
+            })
+        else {
+            return false;
+        };
+        let to = min(max(self.hoffset(&s) - dx, px(0.)), self.hlimit(&s));
+        self.hscroll.insert(s.key, to);
+        cx.notify();
+        true
+    }
+
+    /// Bring display offset `d` of a row that scrolls sideways into view,
+    /// scrolling its block as little as it can.
+    fn reveal_sideways(&mut self, l: &LineLayout, d: usize) {
+        let Some(s) = l.sideways else { return };
+        let x = l.point(d).x;
+        let off = self.hoffset(&s);
+        let margin = min(px(24.), (s.right - s.left) / 4.);
+        let to = if x < s.left + off + margin {
+            x - s.left - margin
+        } else if x + px(2.) > s.right + off - margin {
+            x + px(2.) - s.right + margin
+        } else {
+            off
+        };
+        let to = min(max(to, px(0.)), self.hlimit(&s));
+        self.hscroll.insert(s.key, to);
+    }
+
+    /// A press on a sideways scrollbar's track or thumb: the thumb jumps
+    /// under the pointer if it wasn't, and follows it until the button
+    /// comes up.
+    pub(crate) fn bar_press(&mut self, p: Point<Pixels>, bar: HBar) {
+        let key = bar.key;
+        let off = if bar.thumb.contains(&p) {
+            bar.offset
+        } else {
+            let travel = bar.track.size.width - bar.thumb.size.width;
+            let at = p.x - bar.track.left() - bar.thumb.size.width / 2.;
+            min(max(at * bar.ratio, px(0.)), travel * bar.ratio)
+        };
+        self.hscroll.insert(key, off);
+        self.bar_drag = Some(BarDrag {
+            key,
+            from: p.x,
+            offset: off,
+            ratio: bar.ratio,
+        });
+    }
+
+    pub(crate) fn bar_drag_to(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(d) = self.bar_drag else { return };
+        let to = max(d.offset + (p.x - d.from) * d.ratio, px(0.));
+        // The limit's applied when it's drawn.
+        self.hscroll.insert(d.key, to);
+        cx.notify();
+    }
+
+    pub(crate) fn bar_release(&mut self) -> bool {
+        self.bar_drag.take().is_some()
+    }
+
+    pub(crate) fn bar_dragging(&self) -> bool {
+        self.bar_drag.is_some()
     }
 
     /// The colours of the fenced code block holding line `line`, as spans
@@ -2251,8 +2596,7 @@ impl MarkdownEditor {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        let before =
-            (!self.folded.is_empty() || !self.issues.is_empty()).then(|| self.text.clone());
+        let before = self.keeps_positions().then(|| self.text.clone());
         if let Some(sel) = self.history.undo(&mut self.text) {
             if let Some(before) = before {
                 let edit = [buffer::diff(&before, &self.text)];
@@ -2265,8 +2609,7 @@ impl MarkdownEditor {
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
-        let before =
-            (!self.folded.is_empty() || !self.issues.is_empty()).then(|| self.text.clone());
+        let before = self.keeps_positions().then(|| self.text.clone());
         if let Some(sel) = self.history.redo(&mut self.text) {
             if let Some(before) = before {
                 let edit = [buffer::diff(&before, &self.text)];
@@ -2697,8 +3040,16 @@ impl MarkdownEditor {
 
     // ---------- mouse ----------
 
-    /// The source offset under `p`, from last frame's layout.
+    /// The source offset under `p`, from last frame's layout. On a row
+    /// that scrolls sideways, a point outside what shows counts as its
+    /// nearest edge.
     fn hit(&self, p: Point<Pixels>) -> Option<(usize, usize, Rc<LineLayout>)> {
+        self.hit_at(p, true)
+    }
+
+    /// The same, without keeping to what shows: dragging past a row's edge
+    /// reaches the text beyond it, which scrolls into view.
+    fn hit_at(&self, p: Point<Pixels>, clip: bool) -> Option<(usize, usize, Rc<LineLayout>)> {
         let lines = &self.geometry.lines;
         let (first, last) = (lines.first()?, lines.last()?);
         if p.y < first.1.y {
@@ -2706,7 +3057,11 @@ impl MarkdownEditor {
         }
         for (ix, origin, layout) in lines {
             if p.y < origin.y + layout.height.get() {
-                let local = point(p.x - origin.x, p.y - origin.y);
+                let mut x = p.x;
+                if clip && let Some(c) = self.clip_of(layout) {
+                    x = min(max(x, c.left()), c.right() - px(1.));
+                }
+                let local = point(x - origin.x, p.y - origin.y);
                 return Some((*ix, layout.index(local), layout.clone()));
             }
         }
@@ -2903,7 +3258,7 @@ impl MarkdownEditor {
         let Some((grain, origin)) = self.selecting else {
             return;
         };
-        let Some((ix, d, layout)) = self.hit(p) else {
+        let Some((ix, d, layout)) = self.hit_at(p, false) else {
             return;
         };
         let pos = layout.to_source(d);

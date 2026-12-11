@@ -446,40 +446,82 @@ pub(crate) fn wrapped_rects(
     out
 }
 
+/// Column widths for a table with room `avail`: a column with a `saved`
+/// width keeps it; the others start at their `natural` width and, if the
+/// table's too wide, narrow in proportion, each no further than `floor` (or
+/// its natural width, if that's less). What's still too wide scrolls.
+pub(crate) fn fit_widths(
+    saved: &[Option<f32>],
+    natural: &[f32],
+    avail: f32,
+    floor: f32,
+) -> Vec<f32> {
+    let n = natural.len();
+    let mut widths: Vec<f32> = (0..n)
+        .map(|i| saved.get(i).copied().flatten().unwrap_or(natural[i]))
+        .collect();
+    if widths.iter().sum::<f32>() <= avail {
+        return widths;
+    }
+    let mut free: Vec<usize> = (0..n)
+        .filter(|&i| saved.get(i).copied().flatten().is_none())
+        .collect();
+    while !free.is_empty() {
+        let fixed: f32 = (0..n)
+            .filter(|i| !free.contains(i))
+            .map(|i| widths[i])
+            .sum();
+        let wanted: f32 = free.iter().map(|&i| natural[i]).sum();
+        let scale = ((avail - fixed) / wanted).min(1.);
+        // The ones that would go below their floor stop there; the rest
+        // share what's left.
+        let low: Vec<usize> = free
+            .iter()
+            .copied()
+            .filter(|&i| natural[i] * scale < floor.min(natural[i]))
+            .collect();
+        if low.is_empty() {
+            for &i in &free {
+                widths[i] = natural[i] * scale;
+            }
+            break;
+        }
+        for &i in &low {
+            widths[i] = floor.min(natural[i]);
+        }
+        free.retain(|i| !low.contains(i));
+    }
+    widths
+}
+
 impl MarkdownEditor {
-    /// The column widths table `model` is drawn at in `avail`: saved widths
-    /// where there are some (or the ones being dragged), otherwise as wide
-    /// as their text (`natural`), and scaled down to fit.
+    /// The column widths table `model` is drawn at in `avail`. A column
+    /// sized by hand (or being dragged) keeps its width; the others are as
+    /// wide as their text (`natural`), and narrow to fit, wrapping their
+    /// text, but not below `floor` (or their text's width, if less). A
+    /// table that's still too wide scrolls sideways.
     fn grid_widths(
         &self,
         w: usize,
         model: &TableModel,
         avail: Pixels,
         natural: &[f32],
+        floor: f32,
     ) -> Vec<Pixels> {
         let cols = model.cols().max(1);
         if let Some(drag) = self.table_resize.as_ref().filter(|r| r.widget == w) {
             return drag.widths.iter().map(|w| px(*w)).collect();
         }
-        let mut widths: Vec<f32> = (0..cols)
-            .map(|col| {
-                let natural = natural.get(col).copied().unwrap_or(MIN_COL);
-                model
-                    .widths
-                    .get(col)
-                    .copied()
-                    .flatten()
-                    .map_or(natural, |v| v as f32)
-            })
+        let saved: Vec<Option<f32>> = (0..cols)
+            .map(|col| model.widths.get(col).copied().flatten().map(|v| v as f32))
             .collect();
-        let total: f32 = widths.iter().sum();
-        let avail = f32::from(avail);
-        if total > avail {
-            for w in &mut widths {
-                *w *= avail / total;
-            }
-        }
-        widths.into_iter().map(px).collect()
+        let natural: Vec<f32> = (0..cols)
+            .map(|col| natural.get(col).copied().unwrap_or(MIN_COL))
+            .collect();
+        fit_widths(&saved, &natural, f32::from(avail), floor)
+            .into_iter()
+            .map(px)
+            .collect()
     }
 
     /// Lay out table `w` as a grid `width` wide at most.
@@ -572,7 +614,10 @@ impl MarkdownEditor {
             }
             prepared.push(out);
         }
-        let widths = self.grid_widths(w, &model, width, &natural);
+        // A column narrows to fit, but not below ten times the text size
+        // (about twenty letters): past that the table scrolls sideways.
+        let floor = f32::from(size) * 10.;
+        let widths = self.grid_widths(w, &model, width, &natural, floor);
         let mut col_x = vec![px(0.)];
         for w in &widths {
             col_x.push(*col_x.last().unwrap() + *w);

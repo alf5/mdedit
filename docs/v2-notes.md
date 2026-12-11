@@ -239,6 +239,58 @@ Arch, Wayland, RADV Vulkan). Kept here so later milestones don't relearn them.
   `zen:cols` on release, as one undo step.
 - **Column widths** come from each cell's text shaped unwrapped (so markup
   doesn't count), then saved widths, then scaling down to fit.
+  - **Since 2.5:** a saved width is never scaled (`grid::fit_widths`): the
+    others narrow in proportion, down to ten times the text size each (or
+    their own width, if less), and a table still too wide scrolls
+    sideways. So a resize leaves the other columns alone and the table
+    grows.
+
+## Scrolling sideways: wide tables and code that doesn't wrap (after 2.5)
+
+- **One mechanism for both.** A row that scrolls sideways carries a
+  `Sideways` in its `LineLayout`:
+  - **The block's key:** the first byte of the code block's fence, or of
+    the table's header line.
+  - **What shows, and how far it reaches:** its visible range, and how far
+    right its content reaches, from the column's left.
+  - **A table's ends:** at offset 0 the range widens left for the row
+    grips, and at the end right for the add-column rail. Otherwise it
+    keeps to the column.
+- **Offsets by block.** `hscroll` holds offsets by key, carried through
+  edits like folds (`carry_folds`; undo and redo too, via
+  `keeps_positions`). So do `unwrapped` code blocks.
+  - **Reach builds up:** `reach` keeps each block's widest row laid out so
+    far, and is cleared with the layouts.
+  - **Clamped when read, never written back:** a code block's reach is
+    only known once its rows on screen are laid out, so an offset written
+    back mid-frame would lose the user's place after an edit. `prepare`
+    places rows with the offset so far, then aligns every row of a block
+    to its final offset after the loop. Only code rows, which have no
+    pictures of their own, are ever moved then.
+- **Shift the origin, clip the painting.** A row's `Placed` origin is moved
+  left by its block's offset, so hit testing, the caret, selection, IME
+  bounds and table controls all follow with no other change.
+  - **What doesn't move** (cards, quote bars, guides, task boxes, header
+    buttons, fold chevrons, line numbers, a diagram's preview) is placed
+    from `geometry.content_x` instead.
+  - **What does move** is clipped to `clip_of(row)`:
+    - text, through a content mask;
+    - selection, find and squiggle rectangles, by intersecting them;
+    - table quads, chips and cell formulas, each tagged with its clip;
+    - control hitboxes, intersected, so a hidden control can't be hit.
+- **Input.**
+  - A wheel event that's mostly sideways scrolls the block under the
+    pointer and nothing else.
+  - Shift turns an upright wheel sideways. GPUI's Wayland client already
+    does that; macOS does natively.
+  - The scrollbar's thumb drags, and a press on its track jumps there.
+  - A click outside what shows counts as the nearest visible edge. A drag
+    doesn't, so dragging past the edge selects on and scrolls.
+  - `reveal_sideways` brings the caret into view whenever the vertical
+    autoscroll runs.
+- **Text tabs** (`Body::Text`) use gpui-kit's `set_soft_wrap`. The `wrap`
+  flag lives in the body, starts as `plain`, and is shown by the status bar
+  button and the View menu's check.
 
 ## PDFs (2.2)
 

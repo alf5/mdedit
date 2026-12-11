@@ -9,11 +9,60 @@ use mdedit_core::syntax::LineKind;
 use mdedit_core::display::RowWidget;
 
 use super::table::{Control, Drag, RAIL, controls};
-use super::{Card, Geometry, LIST_INDENT, MarkdownEditor, Placed, max, min};
+use super::{Card, Geometry, HBar, LIST_INDENT, MarkdownEditor, Placed, clip_rect, max, min};
 use mdedit_core::display::{self, Role};
 
 const PAD_X: f32 = 32.;
 const PAD_TOP: f32 = 28.;
+
+/// Something painted, and the part of the window it shows in when it
+/// belongs to a row that scrolls sideways.
+type Clipped = (PaintQuad, Option<Bounds<Pixels>>);
+
+/// Run `f` with painting kept inside `clip`, if there is one.
+fn masked<R>(
+    window: &mut Window,
+    clip: Option<Bounds<Pixels>>,
+    f: impl FnOnce(&mut Window) -> R,
+) -> R {
+    window.with_content_mask(clip.map(|bounds| ContentMask { bounds }), f)
+}
+
+fn paint_clipped(window: &mut Window, quads: &[Clipped]) {
+    for (q, clip) in quads {
+        masked(window, *clip, |window| window.paint_quad(q.clone()));
+    }
+}
+
+/// Lucide's text-wrap icon, 13 pixels across round `center`: two lines,
+/// the lower one curling back under itself. Struck through when `on` is
+/// false.
+fn paint_wrap_icon(window: &mut Window, center: Point<Pixels>, on: bool, ink: Hsla) {
+    let s = 13. / 24.;
+    let at = |x: f32, y: f32| center + point(px((x - 12.) * s), px((y - 12.) * s));
+    let mut path = PathBuilder::stroke(px(1.3));
+    path.move_to(at(3., 5.));
+    path.line_to(at(21., 5.));
+    path.move_to(at(3., 12.));
+    path.line_to(at(17.5, 12.));
+    // Half a circle down the right, as two quarters.
+    let k = 0.5523 * 3.5;
+    path.cubic_bezier_to(at(21., 15.5), at(17.5 + k, 12.), at(21., 15.5 - k));
+    path.cubic_bezier_to(at(17.5, 19.), at(21., 15.5 + k), at(17.5 + k, 19.));
+    path.line_to(at(13., 19.));
+    path.move_to(at(16., 16.));
+    path.line_to(at(13., 19.));
+    path.line_to(at(16., 22.));
+    path.move_to(at(3., 19.));
+    path.line_to(at(9., 19.));
+    if !on {
+        path.move_to(at(2., 2.));
+        path.line_to(at(22., 22.));
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, ink);
+    }
+}
 
 pub(crate) struct EditorElement {
     editor: Entity<MarkdownEditor>,
@@ -27,7 +76,9 @@ impl EditorElement {
 
 pub(crate) struct Frame {
     lines: Vec<Placed>,
-    widgets: Vec<AnyElement>,
+    /// Each line's clip, for those that scroll sideways.
+    clips: Vec<Option<Bounds<Pixels>>>,
+    widgets: Vec<(AnyElement, Option<Bounds<Pixels>>)>,
     rects: Vec<(Bounds<Pixels>, Hsla)>,
     caret: Option<Bounds<Pixels>>,
     thumb: Option<Bounds<Pixels>>,
@@ -36,12 +87,16 @@ pub(crate) struct Frame {
     thumb_color: Hsla,
     /// Cards, quote bars, rules, list guides and inline code's chips: what
     /// goes behind the text.
-    deco: Vec<PaintQuad>,
+    deco: Vec<Clipped>,
     tasks: Vec<Task>,
     /// Code blocks' copy buttons and language buttons, and the header row
-    /// each belongs to.
+    /// each belongs to; and their wrap buttons, with whether the block
+    /// wraps.
     copy: Vec<(Bounds<Pixels>, Hitbox, usize)>,
     langs: Vec<(Bounds<Pixels>, Hitbox, usize)>,
+    wraps: Vec<(Bounds<Pixels>, Hitbox, usize, bool)>,
+    /// The scrollbars of the blocks that scroll sideways.
+    bars: Vec<(HBar, Hitbox)>,
     copy_ink: Hsla,
     copy_hover: Hsla,
     /// The block just copied, and its button's colour for that moment.
@@ -49,8 +104,8 @@ pub(crate) struct Frame {
     copied_ink: Hsla,
     /// Tables: what goes under the text (header, caret cell) and over it
     /// (rules, borders, the hover controls).
-    under: Vec<PaintQuad>,
-    over: Vec<PaintQuad>,
+    under: Vec<Clipped>,
+    over: Vec<Clipped>,
     /// Pointer shapes over the table controls, and for a drag in progress.
     cursors: Vec<(Hitbox, CursorStyle)>,
     drag_cursor: Option<CursorStyle>,
@@ -131,7 +186,7 @@ impl MarkdownEditor {
             let side = px(14.);
             let gutter = l.gutter.as_ref().map_or(px(0.), |g| g.width() + px(8.));
             let x = max(
-                origin.x + l.indent - gutter - side - px(6.),
+                self.geometry.content_x + l.indent - gutter - side - px(6.),
                 bounds.left() + px(2.),
             );
             let y = origin.y + l.pad_top + (l.line_height - side) / 2.;
@@ -174,7 +229,11 @@ impl MarkdownEditor {
         let size = px(self.style.size * 0.72);
         // Beside a reading column, near it (clear of the chevrons and
         // heading numbers); at the window's edge when the text fills it.
-        let column = lines.first().map_or(bounds.left(), |(_, o, _)| o.x);
+        let column = if lines.is_empty() {
+            bounds.left()
+        } else {
+            self.geometry.content_x
+        };
         let right = max(bounds.left() + px(48.), column - px(60.));
         lines
             .iter()
@@ -199,8 +258,15 @@ impl MarkdownEditor {
 }
 
 /// What `prepare` hands back: the visible rows, the widgets drawn among
-/// them (laid out and placed), the reading column, and the content height.
-type Prepared = (Vec<Placed>, Vec<AnyElement>, Pixels, Pixels, Pixels);
+/// them (laid out and placed, each with its clip), the reading column, and
+/// the content height.
+type Prepared = (
+    Vec<Placed>,
+    Vec<(AnyElement, Option<Bounds<Pixels>>)>,
+    Pixels,
+    Pixels,
+    Pixels,
+);
 
 impl MarkdownEditor {
     fn prepare(
@@ -228,6 +294,9 @@ impl MarkdownEditor {
             self.invalidate();
         }
         let content_x = bounds.left() + (bounds.size.width - content_w) / 2.;
+        // Where rows that scroll sideways are clipped goes by these.
+        self.geometry.content_x = content_x;
+        self.geometry.bounds = bounds;
         let view_h = bounds.size.height;
         let top = px(if self.is_embedded() { 10. } else { PAD_TOP });
 
@@ -240,7 +309,11 @@ impl MarkdownEditor {
                     .iter()
                     .map(|s| s.height)
                     .fold(px(0.), |a, b| a + b);
-            let p = layout.point(layout.to_display(self.sel.head));
+            let d = layout.to_display(self.sel.head);
+            // On a row that scrolls sideways, its block scrolls to show the
+            // caret too.
+            self.reveal_sideways(&layout, d);
+            let p = layout.point(d);
             let caret_top = line_top + p.y;
             let caret_bottom = caret_top + layout.line_height;
             let margin = min(px(48.), view_h / 4.);
@@ -263,7 +336,13 @@ impl MarkdownEditor {
             let h = self.slots[ix].height;
             if y + h >= self.scroll_y && y <= self.scroll_y + view_h {
                 let layout = self.layout(ix, window);
-                let origin = point(content_x, bounds.top() + y - self.scroll_y);
+                let fixed = point(content_x, bounds.top() + y - self.scroll_y);
+                // A row that scrolls sideways is placed where its scrolled
+                // text starts (put right below for a code block, whose
+                // reach is only known once its rows are laid out).
+                let shift = layout.sideways.map_or(px(0.), |s| self.hoffset(&s));
+                let origin = fixed - point(shift, px(0.));
+                let clip = self.clip_of(&layout);
                 if let Some(RowWidget::Closed(w) | RowWidget::Preview(w)) = layout.widget {
                     // Lay the widget out at the column's width, under the
                     // row's text (a preview) or in place of it.
@@ -273,8 +352,8 @@ impl MarkdownEditor {
                         AvailableSpace::MinContent,
                     );
                     let measured = el.layout_as_root(space, window, cx);
-                    el.prepaint_at(origin + point(px(0.), layout.text_h), window, cx);
-                    widgets.push(el);
+                    el.prepaint_at(fixed + point(px(0.), layout.text_h), window, cx);
+                    widgets.push((el, None));
                     let height = layout.text_h + measured.height;
                     layout.height.set(height);
                     self.slots[ix].height = height;
@@ -302,7 +381,7 @@ impl MarkdownEditor {
                     let mut el = img(image.clone()).w(s.width).h(s.height).into_any_element();
                     el.layout_as_root(s.map(AvailableSpace::Definite), window, cx);
                     el.prepaint_at(at, window, cx);
-                    widgets.push(el);
+                    widgets.push((el, clip));
                 }
                 // And a table's, in its cells.
                 if let Some(g) = &layout.grid {
@@ -310,13 +389,20 @@ impl MarkdownEditor {
                         let mut el = img(image.clone()).w(s.width).h(s.height).into_any_element();
                         el.layout_as_root(s.map(AvailableSpace::Definite), window, cx);
                         el.prepaint_at(at, window, cx);
-                        widgets.push(el);
+                        widgets.push((el, clip));
                     }
                 }
                 lines.push((ix, origin, layout.clone()));
                 y += layout.height.get();
             } else {
                 y += h;
+            }
+        }
+        // Every row of a block that scrolls sideways at the block's offset,
+        // now that the rows on screen have all been laid out.
+        for (_, origin, l) in &mut lines {
+            if let Some(s) = l.sideways {
+                origin.x = content_x - self.hoffset(&s);
             }
         }
         // Room to scroll the last line up to the middle of the window (an
@@ -342,7 +428,8 @@ impl MarkdownEditor {
     /// What's drawn behind the visible rows in the rendered modes, after
     /// ZenNotes: cards behind code blocks, the frontmatter and callouts;
     /// quote bars, rules and list guides; inline code's chips; task boxes;
-    /// and code blocks' copy buttons.
+    /// and code blocks' copy, language and wrap buttons. All of it stays
+    /// put when a row scrolls sideways, except the chips in its text.
     #[allow(clippy::type_complexity)]
     fn decorations(
         &self,
@@ -350,14 +437,16 @@ impl MarkdownEditor {
         content_w: Pixels,
         window: &mut Window,
     ) -> (
-        Vec<PaintQuad>,
+        Vec<Clipped>,
         Vec<Task>,
         Vec<(Bounds<Pixels>, Hitbox, usize)>,
         Vec<(Bounds<Pixels>, Hitbox, usize)>,
+        Vec<(Bounds<Pixels>, Hitbox, usize, bool)>,
     ) {
         let c = &self.style.colors;
-        let (mut deco, mut tasks, mut copy, mut langs) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut deco, mut tasks, mut copy, mut langs, mut wraps) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let fx = self.geometry.content_x;
 
         // Cards: a run of rows on one, rounded where it starts and ends (a
         // card cut by the window's edge runs on past it).
@@ -390,8 +479,8 @@ impl MarkdownEditor {
             };
             let y0 = top_origin.y - if on.first { px(0.) } else { px(40.) };
             let y1 = end_origin.y + end_h + if last { px(0.) } else { px(40.) };
-            let x0 = top_origin.x + top.card_x;
-            let b = Bounds::from_corners(point(x0, y0), point(top_origin.x + content_w, y1));
+            let x0 = fx + top.card_x;
+            let b = Bounds::from_corners(point(x0, y0), point(fx + content_w, y1));
             let (bg, edge) = match on.card {
                 Card::Code => (
                     c.bg.blend(c.surface_alt.opacity(0.55)),
@@ -403,12 +492,13 @@ impl MarkdownEditor {
                     (c.bg.blend(k.opacity(0.08)), k.opacity(0.35))
                 }
             };
-            deco.push(
+            deco.push((
                 fill(b, bg)
                     .corner_radii(px(8.))
                     .border_widths(px(1.))
                     .border_color(edge),
-            );
+                None,
+            ));
             i = j + 1;
         }
 
@@ -424,39 +514,45 @@ impl MarkdownEditor {
                 l.quote
             };
             for q in 0..bars {
-                deco.push(fill(
-                    Bounds::new(
-                        point(origin.x + px(q as f32 * 20.), origin.y),
-                        size(px(3.), h),
+                deco.push((
+                    fill(
+                        Bounds::new(point(fx + px(q as f32 * 20.), origin.y), size(px(3.), h)),
+                        c.quote,
                     ),
-                    c.quote,
+                    None,
                 ));
             }
             // A rule.
             if l.kind == LineKind::Hr && l.display.text.is_empty() {
-                deco.push(fill(
-                    Bounds::new(
-                        point(origin.x + l.indent, origin.y + h / 2. - px(1.)),
-                        size(content_w - l.indent, px(2.)),
+                deco.push((
+                    fill(
+                        Bounds::new(
+                            point(fx + l.indent, origin.y + h / 2. - px(1.)),
+                            size(content_w - l.indent, px(2.)),
+                        ),
+                        c.border,
                     ),
-                    c.border,
+                    None,
                 ));
             }
             // Guides down a nested list, under each enclosing item's marker.
             if l.list > 1 && l.grid.is_none() && l.kind != LineKind::Blank {
                 let base = l.card_x - px(l.list as f32 * LIST_INDENT);
                 for level in 1..l.list {
-                    let x = origin.x + base + px(level as f32 * LIST_INDENT - 11.);
-                    deco.push(fill(
-                        Bounds::new(point(x, origin.y), size(px(1.), h)),
-                        c.faint.opacity(0.16),
+                    let x = fx + base + px(level as f32 * LIST_INDENT - 11.);
+                    deco.push((
+                        fill(
+                            Bounds::new(point(x, origin.y), size(px(1.), h)),
+                            c.faint.opacity(0.16),
+                        ),
+                        None,
                     ));
                 }
             }
             // A task's box, in the margin.
             if let Some(display::Gutter::Task { done, .. }) = &l.display.gutter {
                 let side = px(self.style.size.round());
-                let x = origin.x + l.indent - px(LIST_INDENT) + px(3.);
+                let x = fx + l.indent - px(LIST_INDENT) + px(3.);
                 let y = origin.y + l.pad_top + (l.line_height - side) / 2.;
                 tasks.push(Task {
                     bounds: Bounds::new(point(x, y), size(side, side)),
@@ -470,18 +566,22 @@ impl MarkdownEditor {
             if l.kind == LineKind::FenceOpen && l.card.is_some_and(|k| k.first) {
                 let revealed = l.display.text.starts_with('`') || l.display.text.starts_with('~');
                 if !revealed {
-                    let b = Bounds::new(
-                        point(
-                            origin.x + content_w - px(8. + 20.),
-                            origin.y + (h - px(18.)) / 2.,
-                        ),
-                        size(px(20.), px(18.)),
-                    );
+                    let button = |right: f32| {
+                        Bounds::new(
+                            point(fx + content_w - px(right), origin.y + (h - px(18.)) / 2.),
+                            size(px(20.), px(18.)),
+                        )
+                    };
+                    let b = button(8. + 20.);
                     copy.push((b, window.insert_hitbox(b, HitboxBehavior::Normal), *ix));
+                    // Beside it, wrapping on and off.
+                    let b = button(8. + 20. + 4. + 20.);
+                    let on = self.code_wraps(self.rows[*ix].lines.start);
+                    wraps.push((b, window.insert_hitbox(b, HitboxBehavior::Normal), *ix, on));
                     // The language, with a chevron: a button for the menu.
                     let label = l.shaped.width();
                     let b = Bounds::new(
-                        point(origin.x + l.indent - px(7.), origin.y + (h - px(18.)) / 2.),
+                        point(fx + l.indent - px(7.), origin.y + (h - px(18.)) / 2.),
                         size(label + px(7. + 3. + 8. + 5.), px(18.)),
                     );
                     langs.push((b, window.insert_hitbox(b, HitboxBehavior::Normal), *ix));
@@ -518,6 +618,8 @@ impl MarkdownEditor {
                     None => push_runs(&l.display.runs, 0),
                 }
                 let mut pills: Vec<Bounds<Pixels>> = Vec::new();
+                // In a table that scrolls sideways, they go with its text.
+                let clip = self.clip_of(l);
                 for (a, b, tag) in spans {
                     for r in l.rects(*origin, a, b, false, content_w - l.indent) {
                         let band = Bounds::new(
@@ -527,7 +629,7 @@ impl MarkdownEditor {
                         if tag {
                             pills.push(band);
                         } else {
-                            deco.push(fill(band, c.code_bg).corner_radii(px(4.)));
+                            deco.push((fill(band, c.code_bg).corner_radii(px(4.)), clip));
                         }
                     }
                 }
@@ -552,11 +654,76 @@ impl MarkdownEditor {
                         point(p.left() - l_ext, p.top()),
                         point(p.right() + r_ext, p.bottom()),
                     );
-                    deco.push(fill(pill, c.accent.opacity(0.1)).corner_radii(chip_h / 2.));
+                    deco.push((
+                        fill(pill, c.accent.opacity(0.1)).corner_radii(chip_h / 2.),
+                        clip,
+                    ));
                 }
             }
         }
-        (deco, tasks, copy, langs)
+        (deco, tasks, copy, langs, wraps)
+    }
+
+    /// The scrollbars of the blocks on screen that scroll sideways and have
+    /// somewhere to go: under a table, and along the bottom of a code
+    /// block's card (when its end is on screen).
+    fn hbars(
+        &self,
+        lines: &[Placed],
+        content_w: Pixels,
+        window: &mut Window,
+    ) -> Vec<(HBar, Hitbox)> {
+        let fx = self.geometry.content_x;
+        let mut out: Vec<(HBar, Hitbox)> = Vec::new();
+        for (k, (_, origin, l)) in lines.iter().enumerate() {
+            let Some(s) = l.sideways else { continue };
+            let limit = self.hlimit(&s);
+            if limit <= px(0.5) || out.iter().any(|(b, _)| b.key == s.key) {
+                continue;
+            }
+            let track = if let Some(g) = &l.grid {
+                // Below the room for the add-row rail.
+                let bottom = g.row_y.last().copied().unwrap_or_default();
+                let y = origin.y + bottom + px(super::grid::BOTTOM - 1.);
+                Bounds::new(point(fx, y), size(content_w, px(5.)))
+            } else {
+                // A code block's: in the row that ends its card (its
+                // closing fence), if that's on screen.
+                let on_code = |r: &super::LineLayout| r.card.is_some_and(|c| c.card == Card::Code);
+                let Some((_, end_origin, end)) = lines[k..]
+                    .iter()
+                    .take_while(|(_, _, r)| on_code(r) && r.sideways.is_none_or(|t| t.key == s.key))
+                    .find(|(_, _, r)| r.card.is_some_and(|c| c.last))
+                else {
+                    continue;
+                };
+                let y = end_origin.y + end.height.get() - px(9.);
+                Bounds::new(
+                    point(fx + s.left + px(8.), y),
+                    size(s.right - s.left - px(16.), px(5.)),
+                )
+            };
+            let visible = s.right - s.left;
+            let whole = visible + limit;
+            let thumb_w = max(track.size.width * (visible / whole), px(28.));
+            let travel = max(track.size.width - thumb_w, px(1.));
+            let off = self.hoffset(&s);
+            let thumb = Bounds::new(
+                point(track.left() + travel * (off / limit), track.top()),
+                size(thumb_w, track.size.height),
+            );
+            let bar = HBar {
+                key: s.key,
+                track,
+                thumb,
+                offset: off,
+                ratio: limit / travel,
+            };
+            // Taller than it looks, so it's easy to catch.
+            let hit = track.dilate(px(3.));
+            out.push((bar, window.insert_hitbox(hit, HitboxBehavior::Normal)));
+        }
+        out
     }
 
     /// The quads that draw the visible tables, and their controls when one
@@ -568,8 +735,8 @@ impl MarkdownEditor {
         focused: bool,
         window: &mut Window,
     ) -> (
-        Vec<PaintQuad>,
-        Vec<PaintQuad>,
+        Vec<Clipped>,
+        Vec<Clipped>,
         Vec<(Hitbox, CursorStyle)>,
         Option<CursorStyle>,
     ) {
@@ -584,7 +751,7 @@ impl MarkdownEditor {
         let rail = bg.blend(super::style::hsla(p.bg_soft).opacity(0.9));
         let grip = super::style::hsla(p.diagram_surface_alt);
         let edge = super::style::hsla(p.border).opacity(0.9);
-        let (mut under, mut over, mut cursors) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut under_all, mut over_all, mut cursors) = (Vec::new(), Vec::new(), Vec::new());
         let drag = self.table_dragging();
         let drag_cursor = match drag {
             Some(Drag::Row { .. } | Drag::Col { .. }) => Some(CursorStyle::ClosedHand),
@@ -593,6 +760,16 @@ impl MarkdownEditor {
         };
         for (ix, origin, l) in lines {
             let Some(g) = &l.grid else { continue };
+            // A table that scrolls sideways shows only within its clip, and
+            // its controls past that can't be reached.
+            let clip = self.clip_of(l);
+            let mut under = |q: PaintQuad| under_all.push((q, clip));
+            let mut over = |q: PaintQuad| over_all.push((q, clip));
+            let mut reach = |b: Bounds<Pixels>, style: CursorStyle| {
+                if let Some(b) = clip_rect(b, clip) {
+                    cursors.push((window.insert_hitbox(b, HitboxBehavior::Normal), style));
+                }
+            };
             let at = |b: Bounds<Pixels>| Bounds::new(*origin + b.origin, b.size);
             let table = at(g.bounds());
             let radius = px(6.);
@@ -601,7 +778,7 @@ impl MarkdownEditor {
                 point(px(0.), g.row_y[0]),
                 point(g.width(), g.row_y[1]),
             ));
-            under.push(
+            under(
                 fill(head, bg.blend(grip.opacity(0.7))).corner_radii(Corners {
                     top_left: radius,
                     top_right: radius,
@@ -614,8 +791,8 @@ impl MarkdownEditor {
                 && let Some(k) = g.cell_at_source(self.sel.head)
             {
                 let cell = at(g.cell_bounds(g.cells[k].r, g.cells[k].c));
-                under.push(fill(cell, c.accent.opacity(0.10)));
-                over.push(quad(
+                under(fill(cell, c.accent.opacity(0.10)));
+                over(quad(
                     cell,
                     px(0.),
                     transparent_black(),
@@ -626,13 +803,13 @@ impl MarkdownEditor {
             }
             // Rules between rows and columns, and the border round it all.
             for y in &g.row_y[1..g.row_y.len() - 1] {
-                over.push(fill(
+                over(fill(
                     Bounds::new(*origin + point(px(0.), *y), size(g.width(), px(1.))),
                     edge,
                 ));
             }
             for x in &g.col_x[1..g.col_x.len() - 1] {
-                over.push(fill(
+                over(fill(
                     Bounds::new(
                         point(origin.x + *x, table.top()),
                         size(px(1.), table.size.height),
@@ -640,7 +817,7 @@ impl MarkdownEditor {
                     edge,
                 ));
             }
-            over.push(outline(table, edge, BorderStyle::Solid).corner_radii(radius));
+            over(outline(table, edge, BorderStyle::Solid).corner_radii(radius));
 
             // The controls, while the pointer is near (or a press is on).
             let hover = self.table_hover.filter(|h| h.row == *ix);
@@ -663,7 +840,7 @@ impl MarkdownEditor {
                         let lit = under_pointer == Some(control)
                             || matches!(active, Some(Drag::Rail { control: k, .. }) if k == control);
                         let pill = px(RAIL / 2.);
-                        over.push(if lit {
+                        over(if lit {
                             fill(b, c.accent.opacity(0.85)).corner_radii(pill)
                         } else {
                             fill(b, rail)
@@ -673,18 +850,15 @@ impl MarkdownEditor {
                         });
                         let ink = if lit { accent_text } else { c.muted };
                         let mid = b.center();
-                        over.push(fill(
+                        over(fill(
                             Bounds::new(mid - point(px(3.5), px(0.5)), size(px(7.), px(1.))),
                             ink,
                         ));
-                        over.push(fill(
+                        over(fill(
                             Bounds::new(mid - point(px(0.5), px(3.5)), size(px(1.), px(7.))),
                             ink,
                         ));
-                        cursors.push((
-                            window.insert_hitbox(b, HitboxBehavior::Normal),
-                            CursorStyle::PointingHand,
-                        ));
+                        reach(b, CursorStyle::PointingHand);
                     }
                     Control::ColGrip(i) | Control::RowGrip(i) => {
                         let col = matches!(control, Control::ColGrip(_));
@@ -693,10 +867,7 @@ impl MarkdownEditor {
                         } else {
                             hover.and_then(|h| h.body) == Some(i)
                         };
-                        cursors.push((
-                            window.insert_hitbox(b, HitboxBehavior::Normal),
-                            CursorStyle::OpenHand,
-                        ));
+                        reach(b, CursorStyle::OpenHand);
                         if !on || moving || resizing.is_some() {
                             continue;
                         }
@@ -717,7 +888,7 @@ impl MarkdownEditor {
                                 ),
                             )
                         };
-                        over.push(
+                        over(
                             fill(pill, grip)
                                 .corner_radii(px(4.))
                                 .border_widths(px(1.))
@@ -733,7 +904,7 @@ impl MarkdownEditor {
                                     + px((a as f32 - (across - 1) as f32 / 2.) * pitch - dot / 2.);
                                 let y = mid.y
                                     + px((d as f32 - (down - 1) as f32 / 2.) * pitch - dot / 2.);
-                                over.push(
+                                over(
                                     fill(Bounds::new(point(x, y), size(px(dot), px(dot))), c.muted)
                                         .corner_radii(px(dot / 2.)),
                                 );
@@ -741,13 +912,10 @@ impl MarkdownEditor {
                         }
                     }
                     Control::Resize(i) => {
-                        cursors.push((
-                            window.insert_hitbox(b, HitboxBehavior::Normal),
-                            CursorStyle::ResizeColumn,
-                        ));
+                        reach(b, CursorStyle::ResizeColumn);
                         let x = origin.x + g.col_x[i + 1] - px(1.);
                         if resizing == Some(i) {
-                            over.push(fill(
+                            over(fill(
                                 Bounds::new(point(x, table.top()), size(px(2.), table.size.height)),
                                 c.accent.opacity(0.55),
                             ));
@@ -755,7 +923,7 @@ impl MarkdownEditor {
                             && resizing.is_none()
                             && hover.and_then(|h| h.head) == Some(i)
                         {
-                            over.push(fill(
+                            over(fill(
                                 Bounds::new(point(x, b.top()), size(px(2.), b.size.height)),
                                 c.accent.opacity(0.55),
                             ));
@@ -771,7 +939,7 @@ impl MarkdownEditor {
                     } else {
                         g.row_y[to + 1]
                     };
-                    over.push(fill(
+                    over(fill(
                         Bounds::new(
                             point(table.left(), origin.y + y - px(1.)),
                             size(table.size.width, px(2.)),
@@ -785,7 +953,7 @@ impl MarkdownEditor {
                     } else {
                         g.col_x[to]
                     };
-                    over.push(fill(
+                    over(fill(
                         Bounds::new(
                             point(origin.x + x - px(1.), table.top()),
                             size(px(2.), table.size.height),
@@ -796,7 +964,7 @@ impl MarkdownEditor {
                 _ => {}
             }
         }
-        (under, over, cursors, drag_cursor)
+        (under_all, over_all, cursors, drag_cursor)
     }
 }
 
@@ -839,10 +1007,13 @@ impl Element for EditorElement {
             let (lines, widgets, _, content_w, total) = ed.prepare(bounds, window, cx);
             let colors = ed.style.colors.clone();
             let mut rects = Vec::new();
+            let clips: Vec<Option<Bounds<Pixels>>> =
+                lines.iter().map(|(_, _, l)| ed.clip_of(l)).collect();
 
             // Find matches, then the selection, over the visible lines.
             let sel = ed.sel.range();
-            for (ix, origin, l) in &lines {
+            for ((ix, origin, l), clip) in lines.iter().zip(&clips) {
+                let clip = *clip;
                 let src = ed.row_range(*ix);
                 if let Some(f) = &ed.find {
                     let first = f.matches.partition_point(|m| m.end < src.start);
@@ -858,7 +1029,9 @@ impl Element for EditorElement {
                             colors.find
                         };
                         for r in l.rects(*origin, a, b, false, content_w - l.indent) {
-                            rects.push((r, color));
+                            if let Some(r) = clip_rect(r, clip) {
+                                rects.push((r, color));
+                            }
                         }
                     }
                 }
@@ -867,20 +1040,25 @@ impl Element for EditorElement {
                     let b = l.to_display(sel.end.min(src.end));
                     let to_eol = sel.end > src.end && l.grid.is_none();
                     for r in l.rects(*origin, a, b, to_eol, content_w - l.indent) {
-                        rects.push((r, colors.selection));
+                        if let Some(r) = clip_rect(r, clip) {
+                            rects.push((r, colors.selection));
+                        }
                     }
                 }
             }
 
+            // The caret, unless its row has scrolled it out of sight.
             let caret_ix = ed.row_at(ed.sel.head);
             let caret = (!ed.is_embedded())
                 .then(|| {
                     lines
                         .iter()
-                        .find(|(ix, ..)| *ix == caret_ix)
-                        .map(|(_, origin, l)| {
+                        .zip(&clips)
+                        .find(|((ix, ..), _)| *ix == caret_ix)
+                        .and_then(|((_, origin, l), clip)| {
                             let p = l.point(l.to_display(ed.sel.head));
-                            Bounds::new(*origin + p, size(px(2.), l.line_height))
+                            let caret = Bounds::new(*origin + p, size(px(2.), l.line_height));
+                            clip_rect(caret, *clip).filter(|r| r.size.width >= px(1.))
                         })
                 })
                 .flatten();
@@ -900,17 +1078,20 @@ impl Element for EditorElement {
             ed.geometry = Geometry {
                 bounds,
                 lines: lines.clone(),
+                content_x: ed.geometry.content_x,
             };
             let folds = ed.fold_marks(&lines, bounds, window);
             let squiggles = ed.squiggles(&lines, content_w);
             let numbers = ed.line_numbers(&lines, bounds, window);
-            let (deco, tasks, copy, langs) = if ed.mode == Mode::Source {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            let (deco, tasks, copy, langs, wraps) = if ed.mode == Mode::Source {
+                Default::default()
             } else {
                 ed.decorations(&lines, content_w, window)
             };
+            let bars = ed.hbars(&lines, content_w, window);
             Frame {
                 lines,
+                clips,
                 widgets,
                 rects,
                 caret,
@@ -922,6 +1103,8 @@ impl Element for EditorElement {
                 tasks,
                 copy,
                 langs,
+                wraps,
+                bars,
                 copy_ink: colors.muted,
                 copy_hover: colors.border.opacity(0.85),
                 copied: ed.copied,
@@ -998,6 +1181,12 @@ impl Element for EditorElement {
                 if !phase.bubble() {
                     return;
                 }
+                // A sideways scrollbar being dragged has the pointer to
+                // itself.
+                if editor.read(cx).bar_dragging() {
+                    editor.update(cx, |ed, cx| ed.bar_drag_to(e.position, cx));
+                    return;
+                }
                 let over = hitbox.is_hovered(window).then_some(e.position);
                 editor.update(cx, |ed, cx| ed.hover_fold(over, cx));
                 if editor.read(cx).is_selecting() {
@@ -1020,6 +1209,9 @@ impl Element for EditorElement {
             window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                 if phase.bubble() {
                     editor.update(cx, |ed, cx| {
+                        if ed.bar_release() {
+                            cx.notify();
+                        }
                         ed.mouse_up(cx);
                         ed.table_release(cx);
                     });
@@ -1028,11 +1220,69 @@ impl Element for EditorElement {
             let editor = self.editor.clone();
             let hitbox = frame.hitbox.clone();
             window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
-                if phase.bubble() && hitbox.should_handle_scroll(window) {
-                    let dy = e.delta.pixel_delta(px(20.)).y;
-                    if editor.update(cx, |ed, cx| ed.scroll(dy, cx)) {
+                if !phase.bubble() || !hitbox.should_handle_scroll(window) {
+                    return;
+                }
+                let d = e.delta.pixel_delta(px(20.));
+                // Shift turns a wheel sideways where the platform doesn't.
+                let (dx, dy) = if e.modifiers.shift && d.x == px(0.) {
+                    (d.y, px(0.))
+                } else {
+                    (d.x, d.y)
+                };
+                // Mostly sideways: the table or code block under the
+                // pointer scrolls, if it can; nothing else does.
+                if dx.abs() > dy.abs() {
+                    if editor.update(cx, |ed, cx| ed.scroll_sideways(e.position, dx, cx)) {
                         cx.stop_propagation();
                     }
+                    return;
+                }
+                if editor.update(cx, |ed, cx| ed.scroll(dy, cx)) {
+                    cx.stop_propagation();
+                }
+            });
+        }
+
+        // A sideways scrollbar: a press on it scrolls, and dragging its
+        // thumb follows the pointer.
+        for (_, hitbox) in &frame.bars {
+            window.set_cursor_style(CursorStyle::Arrow, hitbox);
+        }
+        if !frame.bars.is_empty() {
+            let editor = self.editor.clone();
+            let bars: Vec<(HBar, Hitbox)> = frame.bars.clone();
+            window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                if !phase.bubble() || e.button != MouseButton::Left {
+                    return;
+                }
+                if let Some((bar, _)) = bars.iter().find(|(_, h)| h.is_hovered(window)) {
+                    editor.update(cx, |ed, cx| {
+                        ed.bar_press(e.position, *bar);
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                }
+            });
+        }
+        // A code block's wrap button turns its wrapping on or off.
+        for (_, hitbox, _, _) in &frame.wraps {
+            window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+        }
+        if !frame.wraps.is_empty() {
+            let editor = self.editor.clone();
+            let buttons: Vec<(Hitbox, usize)> = frame
+                .wraps
+                .iter()
+                .map(|(_, h, ix, _)| (h.clone(), *ix))
+                .collect();
+            window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                if !phase.bubble() || e.button != MouseButton::Left {
+                    return;
+                }
+                if let Some((_, ix)) = buttons.iter().find(|(h, _)| h.is_hovered(window)) {
+                    editor.update(cx, |ed, cx| ed.toggle_code_wrap(*ix, cx));
+                    cx.stop_propagation();
                 }
             });
         }
@@ -1082,12 +1332,8 @@ impl Element for EditorElement {
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             // Cards, bars, rules, guides and chips, behind everything.
-            for q in &frame.deco {
-                window.paint_quad(q.clone());
-            }
-            for q in &frame.under {
-                window.paint_quad(q.clone());
-            }
+            paint_clipped(window, &frame.deco);
+            paint_clipped(window, &frame.under);
             for (r, color) in &frame.rects {
                 window.paint_quad(fill(*r, *color));
             }
@@ -1209,41 +1455,66 @@ impl Element for EditorElement {
                     )
                     .ok();
             }
-            for (_, origin, l) in &frame.lines {
-                if let Some(g) = &l.grid {
-                    for cell in &g.cells {
-                        for line in &cell.lines {
-                            line.shaped
-                                .paint(
-                                    *origin + cell.origin + line.at,
-                                    g.line_height,
-                                    TextAlign::Left,
-                                    None,
-                                    window,
-                                    cx,
-                                )
-                                .ok();
-                        }
-                    }
-                    continue;
+            // Code blocks' wrap buttons: lines that wrap round, struck
+            // through while the block's lines run on instead.
+            for (b, hitbox, _, on) in &frame.wraps {
+                if hitbox.is_hovered(window) {
+                    window.paint_quad(fill(*b, frame.copy_hover).corner_radii(px(6.)));
                 }
-                let text_origin = *origin + point(l.indent, l.pad_top);
-                l.shaped
-                    .paint(
-                        text_origin,
-                        l.line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    )
-                    .ok();
+                let ink = if *on {
+                    frame.copy_ink
+                } else {
+                    frame.copy_ink.opacity(0.55)
+                };
+                paint_wrap_icon(window, b.center(), *on, ink);
             }
-            for el in &mut frame.widgets {
-                el.paint(window, cx);
+            for ((_, origin, l), clip) in frame.lines.iter().zip(&frame.clips) {
+                masked(window, *clip, |window| {
+                    if let Some(g) = &l.grid {
+                        for cell in &g.cells {
+                            for line in &cell.lines {
+                                line.shaped
+                                    .paint(
+                                        *origin + cell.origin + line.at,
+                                        g.line_height,
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    )
+                                    .ok();
+                            }
+                        }
+                        return;
+                    }
+                    let text_origin = *origin + point(l.indent, l.pad_top);
+                    l.shaped
+                        .paint(
+                            text_origin,
+                            l.line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        )
+                        .ok();
+                });
             }
-            for q in &frame.over {
-                window.paint_quad(q.clone());
+            for (el, clip) in &mut frame.widgets {
+                masked(window, *clip, |window| el.paint(window, cx));
+            }
+            paint_clipped(window, &frame.over);
+            // Sideways scrollbars: a faint track, and the thumb, darker
+            // under the pointer or while it's dragged.
+            for (bar, hitbox) in &frame.bars {
+                let r = bar.track.size.height / 2.;
+                window.paint_quad(fill(bar.track, frame.thumb_color.opacity(0.35)).corner_radii(r));
+                let thumb = if hitbox.is_hovered(window) {
+                    frame.thumb_color.opacity(1.7)
+                } else {
+                    frame.thumb_color
+                };
+                window.paint_quad(fill(bar.thumb, thumb).corner_radii(r));
             }
             if focus.is_focused(window)
                 && let Some(c) = frame.caret

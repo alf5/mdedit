@@ -26,7 +26,7 @@ pub(crate) const GRIP: f32 = 12.;
 pub(crate) const RAIL: f32 = 9.;
 /// How far the pointer can stray from a table before its controls go away:
 /// above, left, right, below. The controls sit in these margins.
-const MARGIN: (f32, f32, f32, f32) = (14., 16., 9., 9.);
+pub(crate) const MARGIN: (f32, f32, f32, f32) = (14., 16., 9., 9.);
 
 /// One of a hovered table's controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -546,6 +546,12 @@ impl MarkdownEditor {
         let (above, left, right, below) = MARGIN;
         self.geometry.lines.iter().find_map(|(ix, origin, l)| {
             let g = l.grid.as_ref()?;
+            // Of a table that scrolls sideways, only the part that shows.
+            if let Some(c) = self.clip_of(l)
+                && (p.x < c.left() || p.x >= c.right())
+            {
+                return None;
+            }
             let local = point(p.x - origin.x, p.y - origin.y);
             let b = g.bounds();
             let inside = local.x >= b.left() - px(left)

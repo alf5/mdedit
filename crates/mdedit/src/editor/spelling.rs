@@ -85,6 +85,7 @@ impl MarkdownEditor {
         }
         for (ix, origin, l) in lines {
             let src = self.row_range(*ix);
+            let clip = self.clip_of(l);
             let first = self.issues.partition_point(|i| i.range.end < src.start);
             for issue in self.issues[first..].iter() {
                 if issue.range.start > src.end {
@@ -101,7 +102,9 @@ impl MarkdownEditor {
                     self.style.colors.accent
                 };
                 for r in l.rects(*origin, a, b, false, content_w - l.indent) {
-                    out.push((r, color));
+                    if let Some(r) = super::clip_rect(r, clip) {
+                        out.push((r, color));
+                    }
                 }
             }
         }

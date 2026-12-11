@@ -1459,3 +1459,298 @@ fn clicking_near_the_top_does_not_scroll_above_it(cx: &mut TestAppContext) {
     assert_eq!(ed.read_with(cx, |e, _| e.scroll_y), px(0.));
     assert_eq!(head(cx, &ed), 6);
 }
+
+#[test]
+fn columns_narrow_to_a_floor_then_the_table_overflows() {
+    use super::grid::fit_widths;
+    let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01);
+    // Room enough: each column as wide as its text.
+    assert_eq!(
+        fit_widths(&[None, None], &[100., 200.], 400., 150.),
+        [100., 200.]
+    );
+    // Too wide: they narrow in proportion.
+    let w = fit_widths(&[None, None], &[300., 600.], 600., 150.);
+    assert!(near(&w, &[200., 400.]), "{w:?}");
+    // A narrow column stays as it is, and the others share what's left.
+    let w = fit_widths(&[None, None, None], &[60., 400., 1000.], 600., 150.);
+    assert!(near(&w, &[60., 154.2857, 385.7143]), "{w:?}");
+    // None goes below the floor: past that, the table is wider than the room.
+    assert_eq!(fit_widths(&[None; 4], &[400.; 4], 300., 150.), [150.; 4]);
+    // A column sized by hand keeps its width, however wide.
+    assert_eq!(
+        fit_widths(&[Some(500.), None], &[100., 400.], 600., 150.),
+        [500., 150.]
+    );
+}
+
+/// A table of eight columns, each headed and filled with a long phrase.
+fn wide_table() -> String {
+    let head: Vec<String> = (1..=8)
+        .map(|i| format!("Heading number {i} here"))
+        .collect();
+    let body: Vec<String> = (1..=8)
+        .map(|i| format!("Cell text in column {i}"))
+        .collect();
+    format!(
+        "Before\n\n| {} |\n|{}|\n| {} |\n\nAfter\n",
+        head.join(" | "),
+        ["---"; 8].join("|"),
+        body.join(" | ")
+    )
+}
+
+/// The first grid's row: where its box is, its width, the column's, and
+/// how far it scrolls sideways.
+fn table_row(
+    cx: &mut TestAppContext,
+    ed: &Entity<MarkdownEditor>,
+) -> (
+    Point<gpui_kit::Pixels>,
+    gpui_kit::Pixels,
+    gpui_kit::Pixels,
+    Option<super::Sideways>,
+) {
+    ed.read_with(cx, |e, _| {
+        let (_, origin, l) = e
+            .geometry
+            .lines
+            .iter()
+            .find(|(_, _, l)| l.grid.is_some())
+            .unwrap();
+        let g = l.grid.as_ref().unwrap();
+        (*origin, g.width(), e.content_w.unwrap(), l.sideways)
+    })
+}
+
+fn wheel(
+    cx: &mut TestAppContext,
+    h: AnyWindowHandle,
+    at: Point<gpui_kit::Pixels>,
+    delta: Point<gpui_kit::Pixels>,
+    shift: bool,
+) {
+    use gpui_kit::InputEvent as _;
+    cx.update_window(h, |_, window, cx| {
+        window.render_frame(cx);
+        window.pointer_move(at, None, cx);
+        window.dispatch_event(
+            gpui_kit::ScrollEvent {
+                position: at,
+                delta: gpui_kit::ScrollDelta::Pixels(delta),
+                modifiers: gpui_kit::Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_table_too_wide_for_the_column_scrolls_sideways(cx: &mut TestAppContext) {
+    let (h, ed) = open(cx, &wide_table(), Mode::Rendered);
+    let (o, width, column, sideways) = table_row(cx, &ed);
+    let s = sideways.expect("too wide to fit");
+    // Every column stopped narrowing at its floor.
+    assert!(width > column, "{width:?} > {column:?}");
+    let x0 = o.x;
+    let inside = o + gpui_kit::point(px(40.), px(30.));
+    // A sideways wheel (or Shift with an upright one) scrolls it.
+    wheel(cx, h, inside, gpui_kit::point(px(-100.), px(0.)), false);
+    let (o, ..) = table_row(cx, &ed);
+    assert_eq!(o.x, x0 - px(100.));
+    wheel(cx, h, inside, gpui_kit::point(px(0.), px(-50.)), true);
+    let (o, ..) = table_row(cx, &ed);
+    assert_eq!(o.x, x0 - px(150.));
+    // No further than its right edge meets the column's.
+    wheel(cx, h, inside, gpui_kit::point(px(-10000.), px(0.)), false);
+    let (o, ..) = table_row(cx, &ed);
+    assert_eq!(o.x, x0 - (width - column));
+    assert_eq!(ed.read_with(cx, |e, _| e.hoffset(&s)), width - column);
+    // An upright wheel still scrolls the document, not the table.
+    wheel(cx, h, inside, gpui_kit::point(px(0.), px(-40.)), false);
+    let (o2, ..) = table_row(cx, &ed);
+    assert_eq!(o2.x, o.x);
+    assert!(o2.y < o.y);
+    assert_eq!(text(cx, &ed), wide_table());
+}
+
+#[gpui_kit::test]
+fn the_caret_brings_its_cell_into_view(cx: &mut TestAppContext) {
+    let doc = wide_table();
+    let (h, ed) = open(cx, &doc, Mode::Rendered);
+    let (o0, ..) = table_row(cx, &ed);
+    // Into the last cell.
+    let last = doc.find("column 8").unwrap();
+    caret(cx, &ed, last);
+    keys(cx, h, &[]);
+    let (o, ..) = table_row(cx, &ed);
+    assert!(o.x < o0.x, "scrolled to show it");
+    let visible = ed.read_with(cx, |e, _| {
+        let (_, origin, l) = e
+            .geometry
+            .lines
+            .iter()
+            .find(|(_, _, l)| l.grid.is_some())
+            .cloned()
+            .unwrap();
+        let x = origin.x + l.point(l.to_display(e.sel.head)).x;
+        let clip = e.clip_of(&l).unwrap();
+        clip.left() <= x && x <= clip.right()
+    });
+    assert!(visible);
+    // And back to the first.
+    caret(cx, &ed, doc.find("Cell text in column 1").unwrap());
+    keys(cx, h, &[]);
+    assert_eq!(table_row(cx, &ed).0.x, o0.x);
+}
+
+#[gpui_kit::test]
+fn widths_set_by_hand_are_kept_when_wider_than_the_column(cx: &mut TestAppContext) {
+    let doc = "| a | b |\n|---|---|\n| 1 | 2 |\n<!-- zen:cols=600,600 -->\n";
+    let (_, ed) = open(cx, doc, Mode::Rendered);
+    let (_, cols, _) = grid_geometry(cx, &ed);
+    assert_eq!(cols, vec![px(0.), px(600.), px(1200.)]);
+    assert!(table_row(cx, &ed).3.is_some());
+}
+
+#[gpui_kit::test]
+fn widening_a_column_leaves_the_others_alone(cx: &mut TestAppContext) {
+    let (h, ed) = open(
+        cx,
+        "| a | b | c |\n|---|---|---|\n| 1 | 2 | 3 |",
+        Mode::Rendered,
+    );
+    let (o, cols, rows) = grid_geometry(cx, &ed);
+    let widths = |cols: &[gpui_kit::Pixels]| -> Vec<f32> {
+        cols.windows(2)
+            .map(|w| f32::from(w[1] - w[0]).ceil())
+            .collect()
+    };
+    let before = widths(&cols);
+    // Far wider than the column.
+    let column = ed.read_with(cx, |e, _| e.content_w.unwrap());
+    let border = o + gpui_kit::point(cols[1], (rows[0] + rows[1]) / 2.);
+    drag(cx, h, border, border + gpui_kit::point(column, px(0.)));
+    keys(cx, h, &[]);
+    let (_, cols, _) = grid_geometry(cx, &ed);
+    let after = widths(&cols);
+    assert_eq!(after[0], before[0] + f32::from(column).round());
+    assert_eq!(after[1..], before[1..]);
+    assert!(table_row(cx, &ed).3.is_some(), "it scrolls now");
+}
+
+/// The first code line: where its box is, its height, its line height,
+/// and how it scrolls sideways.
+fn code_line(
+    cx: &mut TestAppContext,
+    ed: &Entity<MarkdownEditor>,
+) -> (
+    Point<gpui_kit::Pixels>,
+    gpui_kit::Pixels,
+    gpui_kit::Pixels,
+    Option<super::Sideways>,
+) {
+    ed.read_with(cx, |e, _| {
+        let (_, origin, l) = e
+            .geometry
+            .lines
+            .iter()
+            .find(|(_, _, l)| l.kind == mdedit_core::syntax::LineKind::Code)
+            .unwrap();
+        (*origin, l.height.get(), l.line_height, l.sideways)
+    })
+}
+
+fn click_wrap_button(cx: &mut TestAppContext, h: AnyWindowHandle, ed: &Entity<MarkdownEditor>) {
+    let at = ed.read_with(cx, |e, _| {
+        let (_, origin, l) = e
+            .geometry
+            .lines
+            .iter()
+            .find(|(_, _, l)| l.kind == mdedit_core::syntax::LineKind::FenceOpen)
+            .cloned()
+            .unwrap();
+        let w = e.content_w.unwrap();
+        gpui_kit::point(
+            e.geometry.content_x + w - px(42.),
+            origin.y + l.height.get() / 2.,
+        )
+    });
+    cx.update_window(h, |_, window, cx| {
+        window.render_frame(cx);
+        window.pointer_move(at, None, cx);
+        window.render_frame(cx);
+        window.pointer_down(at, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(at, gpui_kit::MouseButton::Left, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_code_blocks_lines_can_run_on_and_scroll(cx: &mut TestAppContext) {
+    let long = "let x = 1; ".repeat(30);
+    let doc = format!("Text\n\n```rust\n{long}\nshort\n```\n");
+    let (h, ed) = open(cx, &doc, Mode::Rendered);
+    let (_, height, lh, sideways) = code_line(cx, &ed);
+    assert!(height > lh * 1.5, "it wraps to begin with");
+    assert!(sideways.is_none());
+    click_wrap_button(cx, h, &ed);
+    let (o, height, lh, sideways) = code_line(cx, &ed);
+    assert_eq!(height, lh, "one line now");
+    assert!(sideways.is_some());
+    assert_eq!(text(cx, &ed), doc, "the document's unchanged");
+    // The wheel scrolls it, inside its card.
+    let x0 = o.x;
+    wheel(
+        cx,
+        h,
+        o + gpui_kit::point(px(60.), lh / 2.),
+        gpui_kit::point(px(-80.), px(0.)),
+        false,
+    );
+    let (o, ..) = code_line(cx, &ed);
+    assert_eq!(o.x, x0 - px(80.));
+    // And the block's other lines with it.
+    let shorts: Vec<gpui_kit::Pixels> = ed.read_with(cx, |e, _| {
+        e.geometry
+            .lines
+            .iter()
+            .filter(|(_, _, l)| l.kind == mdedit_core::syntax::LineKind::Code)
+            .map(|(_, o, _)| o.x)
+            .collect()
+    });
+    assert_eq!(shorts, vec![x0 - px(80.); 2]);
+    // The button again: it wraps, and isn't scrolled.
+    click_wrap_button(cx, h, &ed);
+    let (o, height, lh, sideways) = code_line(cx, &ed);
+    assert!(height > lh * 1.5);
+    assert!(sideways.is_none());
+    assert_eq!(o.x, x0);
+}
+
+#[gpui_kit::test]
+fn a_code_block_keeps_its_wrapping_through_edits_above_it(cx: &mut TestAppContext) {
+    let long = "word ".repeat(80);
+    let doc = format!("Text\n\n```\n{long}\n```\n");
+    let (h, ed) = open(cx, &doc, Mode::Rendered);
+    click_wrap_button(cx, h, &ed);
+    assert!(code_line(cx, &ed).3.is_some());
+    caret(cx, &ed, 0);
+    typed(cx, h, "More ");
+    keys(cx, h, &[]);
+    assert!(code_line(cx, &ed).3.is_some(), "still runs on");
+    assert!(text(cx, &ed).starts_with("More Text"));
+    // Undone, it still does.
+    keys(cx, h, &["ctrl-z"]);
+    assert!(code_line(cx, &ed).3.is_some());
+}

@@ -1497,6 +1497,19 @@ impl Workspace {
         });
     }
 
+    /// Alt+Z: a text tab's long lines wrap, or don't.
+    fn toggle_word_wrap(
+        &mut self,
+        _: &ToggleWordWrap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(doc) = self.active_doc().cloned() {
+            doc.update(cx, |d, cx| d.toggle_wrap(window, cx));
+            cx.notify();
+        }
+    }
+
     fn toggle_hex_overwrite(
         &mut self,
         _: &ToggleHexOverwrite,
@@ -1714,7 +1727,7 @@ impl Workspace {
             .icon(IconName::Menu)
             .tooltip("Menu")
             .dropdown_menu(move |menu, window, cx| {
-                let (has_doc, can_save_as, split, sidebar, has_markdown, undo, redo) = ws
+                let (has_doc, can_save_as, split, sidebar, has_markdown, undo, redo, wraps) = ws
                     .read_with(cx, |ws, cx| {
                         let doc = ws.active_doc().map(|d| d.read(cx));
                         let editor = doc.and_then(|d| d.markdown()).map(|e| e.read(cx));
@@ -1726,6 +1739,7 @@ impl Workspace {
                             editor.is_some(),
                             editor.is_some_and(|e| e.can_undo()),
                             editor.is_some_and(|e| e.can_redo()),
+                            doc.and_then(|d| d.wraps()),
                         )
                     })
                     .unwrap_or_default();
@@ -1793,6 +1807,12 @@ impl Workspace {
                     })
                     .submenu("View", window, cx, move |m, _, _| {
                         m.menu_with_check("Sidebar", sidebar, Box::new(ToggleSidebar))
+                            .menu_with_check_and_disabled(
+                                "Word Wrap",
+                                wraps == Some(true),
+                                Box::new(ToggleWordWrap),
+                                wraps.is_none(),
+                            )
                             .separator()
                             .menu_with_disabled(
                                 if split {
@@ -2110,7 +2130,7 @@ impl Workspace {
             .and_then(|d| d.read(cx).markdown().cloned())
             .map(|e| (e.read(cx).mode(), e));
         let segment_bg = cx.theme().secondary;
-        let (path, facts, hex_mode) = match &doc {
+        let (path, facts, hex_mode, wraps) = match &doc {
             Some(doc) => {
                 let d = doc.read(cx);
                 let path = d
@@ -2132,9 +2152,9 @@ impl Workspace {
                         }
                     });
                 let hex_mode = d.hex().map(|h| h.read(cx).overwrite);
-                (path, d.status(cx), hex_mode)
+                (path, d.status(cx), hex_mode, d.wraps())
             }
-            None => (String::new(), Vec::new(), None),
+            None => (String::new(), Vec::new(), None, None),
         };
         div()
             .h(px(26.))
@@ -2202,6 +2222,22 @@ impl Workspace {
                                 .tooltip("Overwrite / insert (Insert)")
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(ToggleHexOverwrite), cx)
+                                }),
+                        )
+                    })
+                    .when_some(wraps, |d, on| {
+                        d.child(
+                            Button::new("word-wrap")
+                                .xsmall()
+                                .label("Wrap")
+                                .map(|b| if on { b.outline() } else { b.ghost() })
+                                .tooltip(if on {
+                                    "Long lines wrap: click to stop (Alt+Z)"
+                                } else {
+                                    "Long lines run on: click to wrap them (Alt+Z)"
+                                })
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(ToggleWordWrap), cx)
                                 }),
                         )
                     }),
@@ -2580,6 +2616,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::prefs_changed))
             .on_action(cx.listener(Self::toggle_hex_overwrite))
+            .on_action(cx.listener(Self::toggle_word_wrap))
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.open_paths(paths.paths().to_vec(), window, cx);
@@ -3451,6 +3488,47 @@ mod tests {
         .unwrap();
         assert_eq!(asked(cx), None);
         assert!(ws.read_with(cx, |ws, _| ws.quit_discarded.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn word_wrap_turns_on_and_off_in_text_files(cx: &mut TestAppContext) {
+        let (h, ws) = setup(cx);
+        let dir = scratch("wrap");
+        let txt = dir.join("notes.txt");
+        let code = dir.join("main.rs");
+        std::fs::write(&txt, "A long line of plain text.\n").unwrap();
+        std::fs::write(&code, "fn main() {}\n").unwrap();
+        cx.update_window(h, |_, window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_paths(vec![txt.clone(), code.clone()], window, cx)
+            })
+        })
+        .unwrap();
+        cx.update_window(h, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        let docs: Vec<Entity<crate::doc::DocView>> =
+            ws.read_with(cx, |ws, _| ws.docs().cloned().collect());
+        let wraps = |cx: &mut TestAppContext| -> Vec<Option<bool>> {
+            docs.iter()
+                .map(|d| d.read_with(cx, |d, _| d.wraps()))
+                .collect()
+        };
+        // Plain text wraps to start with; code doesn't.
+        assert_eq!(wraps(cx), vec![Some(true), Some(false)]);
+        // The command turns the active tab's (the code's) on, and Alt+Z
+        // off again.
+        act(cx, h, ToggleWordWrap);
+        assert_eq!(wraps(cx), vec![Some(true), Some(true)]);
+        cx.update_window(h, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("alt-z", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(wraps(cx), vec![Some(true), Some(false)]);
+        // The text's unchanged, and nothing's to save.
+        assert!(!docs[1].read_with(cx, |d, _| d.is_dirty()));
     }
 
     #[gpui_kit::test]

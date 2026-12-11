@@ -38,6 +38,9 @@ pub enum Body {
         markdown: bool,
         /// The text as last loaded or saved, which is what "modified" means.
         saved: SharedString,
+        /// Whether long lines wrap (plain text does to start with, code
+        /// doesn't).
+        wrap: bool,
     },
     Image {
         image: Option<Arc<Image>>,
@@ -621,6 +624,26 @@ impl DocView {
             editor,
             markdown,
             saved,
+            wrap: plain,
+        }
+    }
+
+    /// Whether a text tab wraps its long lines; `None` for any other tab.
+    pub fn wraps(&self) -> Option<bool> {
+        match &self.body {
+            Body::Text { wrap, .. } => Some(*wrap),
+            _ => None,
+        }
+    }
+
+    /// Turn a text tab's wrapping on or off.
+    pub fn toggle_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Body::Text { editor, wrap, .. } = &mut self.body {
+            *wrap = !*wrap;
+            let on = *wrap;
+            editor.update(cx, |e, cx| e.set_soft_wrap(on, window, cx));
+            cx.emit(DocEvent::Changed);
+            cx.notify();
         }
     }
 

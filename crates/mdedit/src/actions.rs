@@ -38,6 +38,7 @@ gpui_kit::actions!(
         OpenSettings,
         PrefsChanged,
         ToggleHexOverwrite,
+        ToggleWordWrap,
         HexUndo,
         HexRedo,
         PdfZoomIn,
@@ -187,6 +188,7 @@ pub fn bind_keys(cx: &mut App) {
     bind(cx, "secondary-w", CloseTab, ws);
     bind(cx, "secondary-q", Quit, ws);
     bind(cx, "secondary-shift-l", ToggleSidebar, ws);
+    bind(cx, "alt-z", ToggleWordWrap, ws);
     bind(cx, "secondary-shift-p", CommandPalette, ws);
     bind(cx, "secondary-p", QuickOpen, ws);
     bind(cx, "secondary-shift-e", ExportHtml, ws);

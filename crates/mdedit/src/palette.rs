@@ -106,6 +106,7 @@ fn commands(markdown: bool) -> Groups {
         "View",
         vec![
             entry("Toggle Sidebar", ToggleSidebar),
+            entry("Toggle Word Wrap (text files)", ToggleWordWrap),
             entry("Split Right / Move to Other Side", SplitRight),
             entry("Join Sides", JoinPanes),
             entry("Next Document", NextTab),

@@ -60,9 +60,16 @@ And it shows Word documents and spreadsheets, read-only.
     - `+` rails on the right and bottom edges add a column or a row.
     - A grip above each header, or left of each row, drags it to a new
       place.
-    - A header's right border drags to resize the column. Widths are saved
-      in a `<!-- zen:cols=… -->` comment after the table, the format
+    - A header's right border drags to resize the column. The other
+      columns keep their widths, so the table grows or shrinks. Widths are
+      saved in a `<!-- zen:cols=… -->` comment after the table, the format
       [ZenNotes-rs](https://github.com/alf5/ZenNotes-rs) uses.
+  - **Wide tables:** columns narrow to fit the page and wrap their text, but
+    not below about twenty letters. A table still too wide scrolls sideways
+    inside the page: a sideways wheel or trackpad swipe, `Shift`+wheel, or
+    the scrollbar under it. The caret's cell scrolls into view. Columns
+    you've resized keep their widths, so such a table scrolls rather than
+    shrinks.
   - **Right-click a cell** to:
     - insert, move or duplicate rows and columns
     - align a column (the current one is ticked)
@@ -122,7 +129,11 @@ And it shows Word documents and spreadsheets, read-only.
   footnotes, alerts (`> [!NOTE]` and the rest, as tinted cards), and fenced
   code with syntax highlighting in the theme's colours.
   - **A code block's header** has its language, which opens a menu to change
-    it, and a copy button.
+    it, a wrap button, and a copy button. Long lines wrap until the wrap
+    button turns that off. Then they run on and the block scrolls sideways
+    inside its card, with a scrollbar along the bottom. The setting is per
+    block and lasts while the document is open; it isn't saved in the
+    file.
 - **Obsidian's Markdown** too:
   - **Callouts** of every kind (`> [!info]`, `> [!bug] Its own title`, …),
     coloured by group as ZenNotes colours them.
@@ -195,7 +206,10 @@ And it shows Word documents and spreadsheets, read-only.
 - **Quick Open** (`Ctrl/Cmd+P`) searches recent files and the open folder.
 - **Anything opens.**
   - **Markdown** gets the editor.
-  - **Other text** gets a code editor with syntax highlighting.
+  - **Other text** gets a code editor with syntax highlighting. Plain text
+    (`.txt`) wraps long lines and code doesn't. The **Wrap** button in the
+    status bar, View → Word Wrap, or `Alt+Z` turns it on or off for the
+    tab.
   - **Images** are shown.
   - **PDFs** get a viewer you can fill in and sign (see below).
   - **Word documents** are typeset into that viewer, and **spreadsheets**
@@ -406,6 +420,7 @@ same on every system.
 | `Ctrl+H` (`Cmd+Alt+F` on macOS) | Replace |
 | `F3` / `Shift+F3` | Next / previous match |
 | `Tab` / `Shift+Tab` | Indent / outdent; next / previous table cell |
+| `Alt+Z` | Text file: word wrap on / off |
 | `Insert` or `Ctrl/Cmd+Shift+O` | Hex editor: overwrite / insert |
 | `Ctrl/Cmd+=` / `-` / `0` | PDF: zoom in / out / fit width |
 | `Space` / `Shift+Space` | PDF: next / previous screen |

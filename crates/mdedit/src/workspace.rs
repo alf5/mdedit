@@ -72,6 +72,9 @@ impl Render for SidebarResize {
 /// A question about unsaved changes that is waiting for its answer.
 enum Pending {
     Close(Entity<DocView>),
+    /// One of several tabs being closed together; the rest are in
+    /// `Workspace::closing`.
+    CloseAll(Entity<DocView>),
     Quit(Entity<DocView>),
 }
 
@@ -87,6 +90,7 @@ enum Answer {
 enum Then {
     Nothing,
     Close,
+    ContinueClosing,
     ContinueQuit,
 }
 
@@ -132,6 +136,8 @@ pub struct Workspace {
     pending: Option<Pending>,
     /// Modified tabs the user chose not to save during this quit.
     quit_discarded: HashSet<EntityId>,
+    /// Modified tabs still to be asked about while closing several at once.
+    closing: Vec<Entity<DocView>>,
     /// Notices files changed on disk underneath their tabs.
     watch: Watch,
     /// The picture viewer, while open, and what had focus before it.
@@ -234,6 +240,7 @@ impl Workspace {
             reveal_pending: None,
             pending: None,
             quit_discarded: HashSet::new(),
+            closing: Vec::new(),
             watch,
             viewer: None,
             _subs: subs,
@@ -464,7 +471,8 @@ impl Workspace {
             doc.update(cx, |d, cx| d.set_root(root.clone(), cx));
         }
         self.sync_files(cx);
-        if !self.sidebar_open {
+        // Opening a folder shows it; closing one leaves the sidebar be.
+        if root.is_some() {
             self.sidebar_open = true;
         }
         cx.notify();
@@ -1025,6 +1033,10 @@ impl Workspace {
                 match then {
                     Then::Nothing => {}
                     Then::Close => self.remove_doc(&doc, window, cx),
+                    Then::ContinueClosing => {
+                        self.remove_doc(&doc, window, cx);
+                        self.continue_closing(window, cx);
+                    }
                     Then::ContinueQuit => self.continue_quit(window, cx),
                 }
             }
@@ -1060,6 +1072,43 @@ impl Workspace {
             self.remove_doc(&doc, window, cx);
         }
         self.activate_doc(&keep, window, cx);
+    }
+
+    /// Close every tab on the active side. The unmodified ones go at
+    /// once; each modified one asks first, in turn, and Cancel stops there.
+    fn close_all_tabs(&mut self, _: &CloseAllTabs, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            return;
+        }
+        let Some(pane) = self.panes.get(self.active) else {
+            return;
+        };
+        let (dirty, clean): (Vec<_>, Vec<_>) = pane
+            .tabs
+            .iter()
+            .cloned()
+            .partition(|d| d.read(cx).is_dirty());
+        for doc in clean {
+            self.remove_doc(&doc, window, cx);
+        }
+        self.closing = dirty;
+        self.continue_closing(window, cx);
+    }
+
+    /// Ask about the next modified tab being closed with the others.
+    fn continue_closing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while !self.closing.is_empty() {
+            let doc = self.closing.remove(0);
+            if self.locate(&doc).is_none() {
+                continue;
+            }
+            if doc.read(cx).is_dirty() {
+                self.activate_doc(&doc, window, cx);
+                self.ask_save(Pending::CloseAll(doc), window, cx);
+                return;
+            }
+            self.remove_doc(&doc, window, cx);
+        }
     }
 
     pub fn close_doc(&mut self, doc: Entity<DocView>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1217,7 +1266,7 @@ impl Workspace {
 
     fn ask_save(&mut self, pending: Pending, window: &mut Window, cx: &mut Context<Self>) {
         let doc = match &pending {
-            Pending::Close(d) | Pending::Quit(d) => d.clone(),
+            Pending::Close(d) | Pending::CloseAll(d) | Pending::Quit(d) => d.clone(),
         };
         self.pending = Some(pending);
         let name = doc.read(cx).name();
@@ -1259,9 +1308,17 @@ impl Workspace {
         };
         match (pending, answer) {
             (Pending::Quit(_), Answer::Cancel) => self.quit_discarded.clear(),
+            (Pending::CloseAll(_), Answer::Cancel) => self.closing.clear(),
             (_, Answer::Cancel) => {}
             (Pending::Close(doc), Answer::Discard) => self.remove_doc(&doc, window, cx),
             (Pending::Close(doc), Answer::Save) => self.save_doc(doc, Then::Close, window, cx),
+            (Pending::CloseAll(doc), Answer::Discard) => {
+                self.remove_doc(&doc, window, cx);
+                self.continue_closing(window, cx);
+            }
+            (Pending::CloseAll(doc), Answer::Save) => {
+                self.save_doc(doc, Then::ContinueClosing, window, cx)
+            }
             (Pending::Quit(doc), Answer::Discard) => {
                 self.quit_discarded.insert(doc.entity_id());
                 self.continue_quit(window, cx);
@@ -1667,6 +1724,7 @@ impl Workspace {
                         .unwrap_or(false);
                     menu.menu("Close", Box::new(CloseTab))
                         .menu("Close Others", Box::new(CloseOtherTabs))
+                        .menu("Close All", Box::new(CloseAllTabs))
                         .separator()
                         .menu(
                             if split {
@@ -1727,7 +1785,17 @@ impl Workspace {
             .icon(IconName::Menu)
             .tooltip("Menu")
             .dropdown_menu(move |menu, window, cx| {
-                let (has_doc, can_save_as, split, sidebar, has_markdown, undo, redo, wraps) = ws
+                let (
+                    has_doc,
+                    can_save_as,
+                    split,
+                    sidebar,
+                    has_markdown,
+                    undo,
+                    redo,
+                    wraps,
+                    has_folder,
+                ) = ws
                     .read_with(cx, |ws, cx| {
                         let doc = ws.active_doc().map(|d| d.read(cx));
                         let editor = doc.and_then(|d| d.markdown()).map(|e| e.read(cx));
@@ -1740,6 +1808,7 @@ impl Workspace {
                             editor.is_some_and(|e| e.can_undo()),
                             editor.is_some_and(|e| e.can_redo()),
                             doc.and_then(|d| d.wraps()),
+                            ws.files.read(cx).root().is_some(),
                         )
                     })
                     .unwrap_or_default();
@@ -1767,6 +1836,7 @@ impl Workspace {
                     .menu("New", Box::new(NewFile))
                     .menu("Open…", Box::new(Open))
                     .menu("Open Folder…", Box::new(OpenFolder))
+                    .menu_with_disabled("Close Folder", Box::new(CloseFolder), !has_folder)
                     .submenu("Open Recent", window, cx, move |mut m, _, _| {
                         if recent.is_empty() {
                             return m.label("No Recent Files");
@@ -2604,6 +2674,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::save_as))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::close_other_tabs))
+            .on_action(cx.listener(Self::close_all_tabs))
             .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::split_right))
@@ -3488,6 +3559,113 @@ mod tests {
         .unwrap();
         assert_eq!(asked(cx), None);
         assert!(ws.read_with(cx, |ws, _| ws.quit_discarded.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn close_all_asks_about_each_modified_tab(cx: &mut TestAppContext) {
+        let (h, ws) = setup(cx);
+        act(cx, h, NewFile);
+        type_into_active(cx, h, &ws, "one");
+        act(cx, h, NewFile); // clean: goes at once
+        act(cx, h, NewFile);
+        type_into_active(cx, h, &ws, "three");
+
+        act(cx, h, CloseAllTabs);
+        assert_eq!(tabs(cx, &ws), vec![vec!["Untitled", "Untitled 3"]]);
+        let asked = |cx: &mut TestAppContext| {
+            ws.read_with(cx, |ws, cx| match &ws.pending {
+                Some(Pending::CloseAll(d)) => Some(d.read(cx).name()),
+                _ => None,
+            })
+        };
+        assert_eq!(asked(cx).as_deref(), Some("Untitled"));
+        let click = |cx: &mut TestAppContext, id: &'static str| {
+            cx.update_window(h, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        // Don't Save drops it, and the next one is asked about.
+        click(cx, "dont-save");
+        assert_eq!(tabs(cx, &ws), vec![vec!["Untitled 3"]]);
+        assert_eq!(asked(cx).as_deref(), Some("Untitled 3"));
+        // Cancel stops there, and the tab stays.
+        click(cx, "cancel");
+        assert_eq!(asked(cx), None);
+        assert_eq!(tabs(cx, &ws), vec![vec!["Untitled 3"]]);
+        assert!(ws.read_with(cx, |ws, _| ws.closing.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn close_all_saves_when_asked_and_leaves_the_other_side(cx: &mut TestAppContext) {
+        let (h, ws) = setup(cx);
+        let dir = scratch("close-all");
+        let path = dir.join("a.md");
+        std::fs::write(&path, "a\n").unwrap();
+        let p = path.clone();
+        cx.update_window(h, |_, window, cx| {
+            ws.update(cx, |ws, cx| ws.open_paths(vec![p], window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        type_into_active(cx, h, &ws, "x");
+        act(cx, h, NewFile);
+        act(cx, h, NewFile);
+        act(cx, h, SplitRight);
+        assert_eq!(
+            tabs(cx, &ws),
+            vec![vec!["a.md", "Untitled"], vec!["Untitled 2"]]
+        );
+
+        // From the left side's menu.
+        let doc = ws.read_with(cx, |ws, _| ws.panes[0].tabs[0].clone());
+        cx.update_window(h, |_, window, cx| {
+            ws.update(cx, |ws, cx| ws.activate_doc(&doc, window, cx))
+        })
+        .unwrap();
+        act(cx, h, CloseAllTabs);
+        assert_eq!(tabs(cx, &ws), vec![vec!["a.md"], vec!["Untitled 2"]]);
+        cx.update_window(h, |_, window, cx| {
+            ws.update(cx, |ws, cx| ws.answer(Answer::Save, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "xa\n");
+        // The emptied side folds away; the other keeps its tab.
+        assert_eq!(tabs(cx, &ws), vec![vec!["Untitled 2"]]);
+        assert!(ws.read_with(cx, |ws, _| ws.pending.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_folder_keeps_the_tabs(cx: &mut TestAppContext) {
+        let (h, ws) = setup(cx);
+        let dir = scratch("close-folder");
+        std::fs::write(dir.join("note.md"), "# Note\n").unwrap();
+        let (d, note) = (dir.clone(), dir.join("note.md"));
+        cx.update_window(h, |_, window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.set_folder(Some(d), cx);
+                ws.open_paths(vec![note], window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(ws.read_with(cx, |ws, cx| ws.files.read(cx).root().is_some()));
+        // Hidden by hand: closing the folder doesn't bring it back.
+        act(cx, h, ToggleSidebar);
+        assert!(!ws.read_with(cx, |ws, _| ws.sidebar_open));
+
+        act(cx, h, CloseFolder);
+        ws.read_with(cx, |ws, cx| {
+            assert!(ws.files.read(cx).root().is_none());
+            assert!(ws.sidebar_tab == super::SidebarTab::Outline);
+            assert!(!ws.sidebar_open);
+        });
+        assert_eq!(tabs(cx, &ws), vec![vec!["note.md"]]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui_kit::test]

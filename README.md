@@ -192,15 +192,18 @@ And it shows Word documents and spreadsheets, read-only.
     open just goes to its tab.
   - **A modified tab** asks before it closes, and quitting walks you through
     each modified tab.
-  - **Right-click a tab** for Close Others, Split Right, or Open Containing
-    Folder.
+  - **Right-click a tab** for Close Others, Close All, Split Right, or Open
+    Containing Folder. Close All closes every tab on that side, asking about
+    each modified one in turn (Cancel stops there).
 - **Side by side**: `Ctrl/Cmd+\` (or dragging a tab) splits the window. Each
   side has its own tabs, and every side can be edited.
 - **The sidebar** (`Ctrl/Cmd+Shift+L`) has three tabs:
   - **Outline** shows the document's headings, follows the caret, and jumps
     on a click.
   - **Files** shows the folder opened with `Ctrl/Cmd+Shift+K`. It reads each
-    directory when you expand it.
+    directory when you expand it. The **×** beside the folder's name (or
+    **Close Folder** in the menu) closes it; its files stay open in their
+    tabs.
   - **Backlinks** lists what links to the document (see above). For a
     signed PDF this tab is **Signatures** instead.
 - **Quick Open** (`Ctrl/Cmd+P`) searches recent files and the open folder.

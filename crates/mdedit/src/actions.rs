@@ -26,6 +26,7 @@ gpui_kit::actions!(
         SaveAs,
         CloseTab,
         CloseOtherTabs,
+        CloseAllTabs,
         Quit,
         ToggleSidebar,
         SplitRight,

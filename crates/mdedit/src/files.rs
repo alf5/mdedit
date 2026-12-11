@@ -21,7 +21,7 @@ use gpui_kit::*;
 use mdedit_core::project::{self, Entry};
 use mdedit_core::tree_watch::TreeWatch;
 
-use crate::actions::OpenFolder;
+use crate::actions::{CloseFolder, OpenFolder};
 
 const ROW_HEIGHT: f32 = 26.;
 /// How long to let a burst of events settle before re-reading: a `git
@@ -389,13 +389,31 @@ impl Render for FilesPanel {
                             .child(title.to_uppercase()),
                     )
                     .child(
-                        Button::new("choose-folder")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::FolderOpen)
-                            .tooltip("Open Folder…")
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(OpenFolder), cx)
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap(px(2.))
+                            .child(
+                                Button::new("choose-folder")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::FolderOpen)
+                                    .tooltip("Open Folder…")
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(OpenFolder), cx)
+                                    }),
+                            )
+                            .when(self.root.is_some(), |d| {
+                                d.child(
+                                    Button::new("close-folder")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .tooltip("Close Folder")
+                                        .on_click(|_, window, cx| {
+                                            window.dispatch_action(Box::new(CloseFolder), cx)
+                                        }),
+                                )
                             }),
                     ),
             )
